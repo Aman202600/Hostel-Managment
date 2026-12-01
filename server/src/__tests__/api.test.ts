@@ -1,0 +1,213 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import mongoose from 'mongoose';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import request from 'supertest';
+import { createApp } from '../app.js';
+import { ensureDefaultWarden } from '../routes/auth.js';
+import { runDailyPaymentJob } from '../services/scheduler.js';
+import { makeCalendarDate } from '../services/paymentWindow.js';
+import { NotificationLog } from '../models/NotificationLog.js';
+
+let mongod: MongoMemoryServer;
+const app = createApp();
+
+async function loginDefaultWarden(): Promise<string> {
+  const res = await request(app)
+    .post('/api/auth/login')
+    .send({ username: 'warden', password: 'warden123' });
+  expect(res.status).toBe(200);
+  return res.body.token as string;
+}
+
+describe('Hostel Bed Tracker API & server rules', () => {
+  beforeAll(async () => {
+    mongod = await MongoMemoryServer.create();
+    await mongoose.connect(mongod.getUri());
+  });
+
+  afterAll(async () => {
+    await mongoose.disconnect();
+    await mongod.stop();
+  });
+
+  beforeEach(async () => {
+    const db = mongoose.connection.db;
+    if (db) {
+      await db.dropDatabase();
+    }
+    await ensureDefaultWarden();
+  });
+
+  it('supports multiple wardens and protects building routes with JWT', async () => {
+    const unauth = await request(app).get('/api/building');
+    expect(unauth.status).toBe(401);
+
+    const reg = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Second Warden', username: 'warden2', password: 'secret' });
+    expect(reg.status).toBe(201);
+    expect(reg.body.warden.role).toBe('warden');
+
+    const me = await request(app)
+      .get('/api/auth/me')
+      .set('Authorization', `Bearer ${reg.body.token}`);
+    expect(me.status).toBe(200);
+    expect(me.body.warden.username).toBe('warden2');
+  });
+
+  it('creates building from setup wizard and enforces room/bed server validation & undo', async () => {
+    const token = await loginDefaultWarden();
+    const auth = { Authorization: `Bearer ${token}` };
+
+    const setupRes = await request(app)
+      .post('/api/setup')
+      .set(auth)
+      .send({
+        hostelName: 'Green Park Hostel',
+        floors: [
+          { name: 'Ground', rooms: [{ name: 'Room G1', bedCount: 4 }] },
+          { name: 'First', rooms: [{ name: 'Room 101', bedCount: 4 }] },
+        ],
+      });
+    expect(setupRes.status).toBe(201);
+    expect(setupRes.body.floors).toHaveLength(2);
+
+    const groundFloor = setupRes.body.floors[0];
+    const roomG1 = groundFloor.rooms[0];
+    const bed3 = roomG1.beds[2];
+
+    // Duplicate room name on same floor blocked
+    const dupRes = await request(app)
+      .post('/api/rooms')
+      .set(auth)
+      .send({ floorId: groundFloor.id, name: 'room g1', bedCount: 4 });
+    expect(dupRes.status).toBe(409);
+    expect(dupRes.body.error).toBe('A room with this name already exists.');
+
+    // Assign Bed 3 as permanent
+    const assignRes = await request(app)
+      .patch(`/api/beds/${bed3.id}/status`)
+      .set(auth)
+      .send({ status: 'PERMANENT', name: 'Ramesh', payDay: 5 });
+    expect(assignRes.status).toBe(200);
+    expect(assignRes.body.floors[0].rooms[0].beds[2].status).toBe('PERMANENT');
+
+    // Attempt to shrink Room G1 to 2 beds while Bed 3 is occupied -> blocked
+    const shrinkBlocked = await request(app)
+      .patch(`/api/rooms/${roomG1.id}`)
+      .set(auth)
+      .send({ bedCount: 2 });
+    expect(shrinkBlocked.status).toBe(400);
+    expect(shrinkBlocked.body.error).toBe('Bed 3 has someone in it. Free it first.');
+
+    // Attempt to delete Room G1 while Bed 3 is occupied -> blocked
+    const delBlocked = await request(app).delete(`/api/rooms/${roomG1.id}`).set(auth);
+    expect(delBlocked.status).toBe(400);
+    expect(delBlocked.body.error).toBe('This room still has people in it.');
+
+    // Shrink Room G1 to 3 beds (removing FREE bed 4) -> allowed, Bed 3 remains PERMANENT
+    const shrinkOk = await request(app)
+      .patch(`/api/rooms/${roomG1.id}`)
+      .set(auth)
+      .send({ bedCount: 3 });
+    expect(shrinkOk.status).toBe(200);
+    expect(shrinkOk.body.floors[0].rooms[0].beds).toHaveLength(3);
+    expect(shrinkOk.body.floors[0].rooms[0].beds[2].status).toBe('PERMANENT');
+
+    // Undo shrink -> Bed 4 is back as FREE, Bed 3 still PERMANENT
+    const undoShrink = await request(app)
+      .post(`/api/undo/${shrinkOk.body.auditLogId}`)
+      .set(auth);
+    expect(undoShrink.status).toBe(200);
+    expect(undoShrink.body.floors[0].rooms[0].beds).toHaveLength(4);
+    expect(undoShrink.body.floors[0].rooms[0].beds[2].status).toBe('PERMANENT');
+
+    // Free Bed 3 then delete Room G1 then Undo delete
+    const freeRes = await request(app)
+      .patch(`/api/beds/${bed3.id}/status`)
+      .set(auth)
+      .send({ status: 'FREE' });
+    expect(freeRes.status).toBe(200);
+
+    const delOk = await request(app).delete(`/api/rooms/${roomG1.id}`).set(auth);
+    expect(delOk.status).toBe(200);
+    expect(delOk.body.floors[0].rooms).toHaveLength(0);
+
+    const undoDel = await request(app).post(`/api/undo/${delOk.body.auditLogId}`).set(auth);
+    expect(undoDel.status).toBe(200);
+    expect(undoDel.body.floors[0].rooms).toHaveLength(1);
+    expect(undoDel.body.floors[0].rooms[0].name).toBe('Room G1');
+
+    // Creating a room with 30 beds succeeds, and 31 beds is blocked
+    const room30Res = await request(app)
+      .post('/api/rooms')
+      .set(auth)
+      .send({ floorId: groundFloor.id, name: 'Dorm G2', bedCount: 30 });
+    expect(room30Res.status).toBe(201);
+    const dormG2 = room30Res.body.floors[0].rooms.find((r: { name: string }) => r.name === 'Dorm G2');
+    expect(dormG2.beds).toHaveLength(30);
+
+    const room31Res = await request(app)
+      .post('/api/rooms')
+      .set(auth)
+      .send({ floorId: groundFloor.id, name: 'Dorm G3', bedCount: 31 });
+    expect(room31Res.status).toBe(400);
+    expect(room31Res.body.error).toBe('Number of beds must be between 1 and 30.');
+  });
+
+  it('loads demo data, marks payment received with undo, and runs daily reminder + rollover job', async () => {
+    const token = await loginDefaultWarden();
+    const auth = { Authorization: `Bearer ${token}` };
+
+    const demoRes = await request(app).post('/api/demo/load').set(auth).send({});
+    expect(demoRes.status).toBe(201);
+    expect(demoRes.body.floors).toHaveLength(3);
+
+    const dueRes = await request(app).get('/api/payments/due').set(auth);
+    expect(dueRes.status).toBe(200);
+    expect(dueRes.body.items).toHaveLength(4);
+    // Unpaid items come first (3 unpaid), then 1 paid
+    expect(dueRes.body.items[0].paid).toBe(false);
+    expect(dueRes.body.items[1].paid).toBe(false);
+    expect(dueRes.body.items[2].paid).toBe(false);
+    expect(dueRes.body.items[3].paid).toBe(true);
+
+    // Run scheduler today -> records an in-app notification with 3 unpaid and 1 paid
+    const jobToday = await runDailyPaymentJob();
+    expect(jobToday.digestsSent).toBe(1);
+
+    const logs = await NotificationLog.find({});
+    expect(logs).toHaveLength(1);
+    expect(logs[0].unpaid).toHaveLength(3);
+    expect(logs[0].paid).toHaveLength(1);
+
+    // Mark first unpaid item as paid, then undo
+    const targetBedId = dueRes.body.items[0].bedId as string;
+    const payRes = await request(app)
+      .post(`/api/beds/${targetBedId}/payment-received`)
+      .set(auth);
+    expect(payRes.status).toBe(200);
+
+    const dueAfterPay = await request(app).get('/api/payments/due').set(auth);
+    const updatedItem = dueAfterPay.body.items.find(
+      (i: { bedId: string }) => i.bedId === targetBedId
+    );
+    expect(updatedItem.paid).toBe(true);
+
+    const undoPay = await request(app)
+      .post(`/api/undo/${payRes.body.auditLogId}`)
+      .set(auth);
+    expect(undoPay.status).toBe(200);
+
+    const dueAfterUndo = await request(app).get('/api/payments/due').set(auth);
+    const revertedItem = dueAfterUndo.body.items.find(
+      (i: { bedId: string }) => i.bedId === targetBedId
+    );
+    expect(revertedItem.paid).toBe(false);
+
+    // Simulate a future date 10 days later -> previously paid resident whose dueDate passed rolls over
+    const futureDate = makeCalendarDate(2027, 1, 15);
+    const rolloverRes = await runDailyPaymentJob(undefined, futureDate);
+    expect(rolloverRes.rolledOverCount).toBeGreaterThanOrEqual(1);
+  });
+});

@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    font-family: 'Atkinson Hyperlegible', system-ui, -apple-system, sans-serif;
+    font-size: 16px;
+    background-color: #f4f6f9;
+    color: #111827;
+  }
+
+  /* Ensure visible 4px focus rings across all interactive elements */
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  a:focus-visible {
+    outline: 4px solid #1d4ed8;
+    outline-offset: 2px;
+  }
+}

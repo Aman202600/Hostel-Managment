@@ -1,0 +1,11 @@
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+export const env = {
+  port: Number(process.env.PORT ?? 4000),
+  mongodbUri: process.env.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/hostel_bed_tracker',
+  jwtSecret: process.env.JWT_SECRET ?? 'hostel-bed-tracker-dev-secret-change-in-production',
+  cronSchedule: process.env.CRON_SCHEDULE ?? '0 9 * * *',
+  cronTimezone: process.env.CRON_TIMEZONE ?? 'Asia/Kolkata',
+};
