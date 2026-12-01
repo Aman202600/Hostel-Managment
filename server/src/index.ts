@@ -1,12 +1,11 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { env } from './config/env.js';
-import { createApp } from './app.js';
+import { createApp } from './createApp.js';
 import { ensureDefaultWarden } from './routes/auth.js';
 import { startPaymentScheduler } from './services/scheduler.js';
 import serverlessApp from './serverless.js';
 
-// Keep direct express import referenced for Vercel zero-config Express detection
 void express;
 
 async function connectDatabase() {

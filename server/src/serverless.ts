@@ -1,6 +1,6 @@
 import express, { NextFunction, Request, Response } from 'express';
 import mongoose from 'mongoose';
-import { createApp } from './app.js';
+import { createApp } from './createApp.js';
 import { ensureDefaultWarden } from './routes/auth.js';
 
 interface MongooseCache {
@@ -61,7 +61,6 @@ export async function ensureDatabaseAndWarden() {
   return cache.conn;
 }
 
-// Keep direct express import referenced for framework detection
 void express;
 
 const app = createApp({
