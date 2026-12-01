@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { Bed, BedStatus, IBed } from '../models/Bed.js';
 import { Room } from '../models/Room.js';
 import { AuthenticatedRequest, requireWarden } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { getBuildingPayload, recordAudit } from '../services/buildingTree.js';
 import {
   computeCheckOutDate,
@@ -36,7 +37,7 @@ function parseCalendarDate(input: string): Date | null {
   return dt;
 }
 
-bedsRouter.patch('/:id/status', requireWarden, async (req: AuthenticatedRequest, res) => {
+bedsRouter.patch('/:id/status', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const bed = await Bed.findById(req.params.id);
   if (!bed) {
     res.status(404).json({ error: 'Bed not found.' });
@@ -137,9 +138,9 @@ bedsRouter.patch('/:id/status', requireWarden, async (req: AuthenticatedRequest,
 
   const payload = await getBuildingPayload();
   res.json({ ...payload, auditLogId, summary });
-});
+}));
 
-bedsRouter.post('/:id/payment-received', requireWarden, async (req: AuthenticatedRequest, res) => {
+bedsRouter.post('/:id/payment-received', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const bed = await Bed.findById(req.params.id);
   if (!bed) {
     res.status(404).json({ error: 'Bed not found.' });
@@ -176,4 +177,4 @@ bedsRouter.post('/:id/payment-received', requireWarden, async (req: Authenticate
 
   const payload = await getBuildingPayload();
   res.json({ ...payload, auditLogId, summary });
-});
+}));

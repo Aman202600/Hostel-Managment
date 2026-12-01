@@ -3,11 +3,12 @@ import { Floor } from '../models/Floor.js';
 import { Room } from '../models/Room.js';
 import { Bed } from '../models/Bed.js';
 import { AuthenticatedRequest, requireWarden } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { getBuildingPayload, recordAudit } from '../services/buildingTree.js';
 
 export const roomsRouter = Router();
 
-roomsRouter.post('/', requireWarden, async (req: AuthenticatedRequest, res) => {
+roomsRouter.post('/', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const floorId = String(req.body?.floorId ?? '');
   const name = String(req.body?.name ?? '').trim();
   const bedCount = Number(req.body?.bedCount);
@@ -71,9 +72,9 @@ roomsRouter.post('/', requireWarden, async (req: AuthenticatedRequest, res) => {
 
   const payload = await getBuildingPayload();
   res.status(201).json({ ...payload, auditLogId, createdRoomId: room._id.toString() });
-});
+}));
 
-roomsRouter.patch('/:id', requireWarden, async (req: AuthenticatedRequest, res) => {
+roomsRouter.patch('/:id', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const room = await Room.findById(req.params.id);
   if (!room) {
     res.status(404).json({ error: 'Room not found.' });
@@ -238,9 +239,9 @@ roomsRouter.patch('/:id', requireWarden, async (req: AuthenticatedRequest, res) 
 
   const payload = await getBuildingPayload();
   res.json({ ...payload, auditLogId });
-});
+}));
 
-roomsRouter.delete('/:id', requireWarden, async (req: AuthenticatedRequest, res) => {
+roomsRouter.delete('/:id', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const room = await Room.findById(req.params.id);
   if (!room) {
     res.status(404).json({ error: 'Room not found.' });
@@ -293,4 +294,4 @@ roomsRouter.delete('/:id', requireWarden, async (req: AuthenticatedRequest, res)
 
   const payload = await getBuildingPayload();
   res.json({ ...payload, auditLogId });
-});
+}));

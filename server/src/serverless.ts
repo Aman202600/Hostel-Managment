@@ -20,10 +20,16 @@ const cache: MongooseCache = globalForMongoose.__hbtMongooseCache ?? {
 };
 globalForMongoose.__hbtMongooseCache = cache;
 
-async function ensureDatabaseAndWarden() {
+export async function ensureDatabaseAndWarden() {
   const uri = process.env.MONGODB_URI;
   if (!uri) {
     throw new Error('MONGODB_URI environment variable is not set.');
+  }
+
+  if (uri.includes('127.0.0.1') || uri.includes('localhost')) {
+    if (process.env.VERCEL) {
+      throw new Error('Production MONGODB_URI must point to MongoDB Atlas, not localhost.');
+    }
   }
 
   if (cache.conn && mongoose.connection.readyState === 1) {
@@ -64,14 +70,14 @@ const app = createApp({
       await ensureDatabaseAndWarden();
       next();
     } catch (err) {
-      console.error('[Serverless Init Error]', err);
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Database connection failed. Check MONGODB_URI.',
+      console.error('[Serverless DB Init Error]', err instanceof Error ? err.message : err);
+      res.status(503).json({
+        error: 'Could not connect to the database. Please try again in a moment.',
       });
     }
+  },
+  checkDatabase: async () => {
+    await ensureDatabaseAndWarden();
   },
 });
 

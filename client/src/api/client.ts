@@ -25,10 +25,22 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+  } catch {
+    throw new Error('Could not reach the server. Check your internet connection and try again.');
+  }
+
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
   if (!res.ok) {
-    throw new Error(data.error || 'Could not complete that step. Please try again.');
+    if (data.error) {
+      throw new Error(data.error);
+    }
+    if (res.status >= 500) {
+      throw new Error('The server could not complete that request right now. Please try again in a moment.');
+    }
+    throw new Error('Could not complete that step. Please try again.');
   }
   return data;
 }

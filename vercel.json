@@ -9,7 +9,9 @@
     "server": {
       "root": "server",
       "framework": "express",
-      "entrypoint": "src/serverless.ts"
+      "buildCommand": "npm run build",
+      "outputDirectory": "dist",
+      "entrypoint": "dist/serverless.js"
     }
   },
   "rewrites": [

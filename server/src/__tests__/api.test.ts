@@ -53,6 +53,26 @@ describe('Hostel Bed Tracker API & server rules', () => {
       .set('Authorization', `Bearer ${reg.body.token}`);
     expect(me.status).toBe(200);
     expect(me.body.warden.username).toBe('warden2');
+
+    // Duplicate username returns 409
+    const dupReg = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Duplicate', username: 'warden2', password: 'secret' });
+    expect(dupReg.status).toBe(409);
+    expect(dupReg.body.error).toBe('This username is already taken. Pick another.');
+
+    // Short username returns 400
+    const shortReg = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Aman', username: 'm', password: 'secret' });
+    expect(shortReg.status).toBe(400);
+    expect(shortReg.body.error).toBe('Username must be at least 3 characters.');
+
+    // Wrong password returns 401
+    const badLogin = await request(app)
+      .post('/api/auth/login')
+      .send({ username: 'warden2', password: 'wrong' });
+    expect(badLogin.status).toBe(401);
   });
 
   it('creates building from setup wizard and enforces room/bed server validation & undo', async () => {

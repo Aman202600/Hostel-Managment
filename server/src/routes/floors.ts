@@ -4,6 +4,7 @@ import { Floor } from '../models/Floor.js';
 import { Room } from '../models/Room.js';
 import { Bed } from '../models/Bed.js';
 import { AuthenticatedRequest, requireWarden } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { getBuildingPayload, recordAudit } from '../services/buildingTree.js';
 
 export const floorsRouter = Router();
@@ -13,7 +14,7 @@ function nextFloorName(order: number): string {
   return names[order] ?? `Floor ${order + 1}`;
 }
 
-floorsRouter.post('/', requireWarden, async (req: AuthenticatedRequest, res) => {
+floorsRouter.post('/', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const building = await Building.findOne({});
   if (!building) {
     res.status(404).json({ error: 'Set up your hostel first.' });
@@ -51,9 +52,9 @@ floorsRouter.post('/', requireWarden, async (req: AuthenticatedRequest, res) => 
 
   const payload = await getBuildingPayload();
   res.status(201).json({ ...payload, auditLogId, createdFloorId: floor._id.toString() });
-});
+}));
 
-floorsRouter.patch('/:id', requireWarden, async (req: AuthenticatedRequest, res) => {
+floorsRouter.patch('/:id', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const floor = await Floor.findById(req.params.id);
   if (!floor) {
     res.status(404).json({ error: 'Floor not found.' });
@@ -98,9 +99,9 @@ floorsRouter.patch('/:id', requireWarden, async (req: AuthenticatedRequest, res)
 
   const payload = await getBuildingPayload();
   res.json({ ...payload, auditLogId });
-});
+}));
 
-floorsRouter.delete('/:id', requireWarden, async (req: AuthenticatedRequest, res) => {
+floorsRouter.delete('/:id', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const floor = await Floor.findById(req.params.id);
   if (!floor) {
     res.status(404).json({ error: 'Floor not found.' });
@@ -165,4 +166,4 @@ floorsRouter.delete('/:id', requireWarden, async (req: AuthenticatedRequest, res
 
   const payload = await getBuildingPayload();
   res.json({ ...payload, auditLogId });
-});
+}));

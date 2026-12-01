@@ -6,15 +6,16 @@ import { Bed } from '../models/Bed.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { NotificationLog } from '../models/NotificationLog.js';
 import { AuthenticatedRequest, requireWarden } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { getBuildingPayload } from '../services/buildingTree.js';
 import { loadDemoBuilding } from '../services/seedDemo.js';
 
 export const buildingRouter = Router();
 
-buildingRouter.get('/building', requireWarden, async (_req, res) => {
+buildingRouter.get('/building', requireWarden, asyncHandler(async (_req, res) => {
   const payload = await getBuildingPayload();
   res.json(payload);
-});
+}));
 
 interface SetupFloorInput {
   name?: string;
@@ -37,7 +38,7 @@ function defaultRoomName(floorOrder: number, roomIndex: number): string {
   return `Room ${num}`;
 }
 
-buildingRouter.post('/setup', requireWarden, async (req: AuthenticatedRequest, res) => {
+buildingRouter.post('/setup', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const hostelName = String(req.body?.hostelName ?? '').trim();
   const floorsInput = req.body?.floors as SetupFloorInput[] | undefined;
 
@@ -116,11 +117,11 @@ buildingRouter.post('/setup', requireWarden, async (req: AuthenticatedRequest, r
 
   const payload = await getBuildingPayload();
   res.status(201).json(payload);
-});
+}));
 
-buildingRouter.post('/demo/load', requireWarden, async (req, res) => {
+buildingRouter.post('/demo/load', requireWarden, asyncHandler(async (req, res) => {
   const buildingName = String(req.body?.hostelName ?? '').trim() || 'Sunrise Hostel';
   await loadDemoBuilding(buildingName);
   const payload = await getBuildingPayload();
   res.status(201).json(payload);
-});
+}));

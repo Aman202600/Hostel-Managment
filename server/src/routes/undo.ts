@@ -5,11 +5,12 @@ import { Floor } from '../models/Floor.js';
 import { Room } from '../models/Room.js';
 import { Bed } from '../models/Bed.js';
 import { AuthenticatedRequest, requireWarden } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { getBuildingPayload, recordAudit } from '../services/buildingTree.js';
 
 export const undoRouter = Router();
 
-undoRouter.post('/undo/:logId', requireWarden, async (req: AuthenticatedRequest, res) => {
+undoRouter.post('/undo/:logId', requireWarden, asyncHandler(async (req: AuthenticatedRequest, res) => {
   const log = await AuditLog.findById(req.params.logId);
   if (!log) {
     res.status(404).json({ error: 'Nothing found to undo.' });
@@ -226,4 +227,4 @@ undoRouter.post('/undo/:logId', requireWarden, async (req: AuthenticatedRequest,
 
   const buildingPayload = await getBuildingPayload();
   res.json({ ...buildingPayload, undoneSummary: log.summary });
-});
+}));

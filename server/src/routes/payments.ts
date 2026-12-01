@@ -5,6 +5,7 @@ import { Floor } from '../models/Floor.js';
 import { Bed } from '../models/Bed.js';
 import { NotificationLog } from '../models/NotificationLog.js';
 import { requireWarden } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import {
   diffCalendarDays,
   getTodayCalendarDate,
@@ -15,7 +16,7 @@ import { runDailyPaymentJob } from '../services/scheduler.js';
 
 export const paymentsRouter = Router();
 
-paymentsRouter.get('/payments/due', requireWarden, async (_req, res) => {
+paymentsRouter.get('/payments/due', requireWarden, asyncHandler(async (_req, res) => {
   const building = await Building.findOne({});
   if (!building) {
     res.json({ items: [] });
@@ -58,9 +59,9 @@ paymentsRouter.get('/payments/due', requireWarden, async (_req, res) => {
     });
 
   res.json({ items });
-});
+}));
 
-paymentsRouter.get('/notifications', requireWarden, async (_req, res) => {
+paymentsRouter.get('/notifications', requireWarden, asyncHandler(async (_req, res) => {
   const logs = await NotificationLog.find({}).sort({ createdAt: -1 }).limit(20);
   res.json({
     notifications: logs.map((n) => ({
@@ -73,19 +74,19 @@ paymentsRouter.get('/notifications', requireWarden, async (_req, res) => {
       createdAt: n.createdAt.toISOString(),
     })),
   });
-});
+}));
 
-paymentsRouter.post('/notifications/read-all', requireWarden, async (_req, res) => {
+paymentsRouter.post('/notifications/read-all', requireWarden, asyncHandler(async (_req, res) => {
   await NotificationLog.updateMany({ read: false }, { $set: { read: true } });
   res.json({ ok: true });
-});
+}));
 
-paymentsRouter.post('/notifications/run', requireWarden, async (_req, res) => {
+paymentsRouter.post('/notifications/run', requireWarden, asyncHandler(async (_req, res) => {
   const result = await runDailyPaymentJob();
   res.json(result);
-});
+}));
 
-paymentsRouter.get('/cron/daily-payments', async (req, res) => {
+paymentsRouter.get('/cron/daily-payments', asyncHandler(async (req, res) => {
   const cronSecret = process.env.CRON_SECRET;
   if (cronSecret && req.headers.authorization !== `Bearer ${cronSecret}`) {
     res.status(401).json({ error: 'Unauthorized cron request.' });
@@ -93,4 +94,4 @@ paymentsRouter.get('/cron/daily-payments', async (req, res) => {
   }
   const result = await runDailyPaymentJob();
   res.json(result);
-});
+}));
