@@ -210,4 +210,17 @@ describe('Hostel Bed Tracker API & server rules', () => {
     const rolloverRes = await runDailyPaymentJob(undefined, futureDate);
     expect(rolloverRes.rolledOverCount).toBeGreaterThanOrEqual(1);
   });
+
+  it('serves health check with CORS headers and runs cron payment endpoint', async () => {
+    const healthRes = await request(app)
+      .get('/api/health')
+      .set('Origin', 'http://localhost:5173');
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.body.status).toBe('ok');
+    expect(healthRes.headers['access-control-allow-origin']).toBe('http://localhost:5173');
+
+    const cronRes = await request(app).get('/api/cron/daily-payments');
+    expect(cronRes.status).toBe(200);
+    expect(cronRes.body.runDateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
 });

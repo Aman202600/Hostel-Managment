@@ -1,40 +1,67 @@
-import type { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { createApp } from './app.js';
 import { ensureDefaultWarden } from './routes/auth.js';
 
-const app = createApp();
-let initPromise: Promise<void> | null = null;
+interface MongooseCache {
+  conn: typeof mongoose | null;
+  promise: Promise<typeof mongoose> | null;
+  seeded: boolean;
+}
 
-async function ensureReady() {
+const globalForMongoose = globalThis as typeof globalThis & {
+  __hbtMongooseCache?: MongooseCache;
+};
+
+const cache: MongooseCache = globalForMongoose.__hbtMongooseCache ?? {
+  conn: null,
+  promise: null,
+  seeded: false,
+};
+globalForMongoose.__hbtMongooseCache = cache;
+
+async function ensureDatabaseAndWarden() {
   const uri = process.env.MONGODB_URI;
   if (!uri) {
     throw new Error('MONGODB_URI environment variable is not set.');
   }
 
-  if (mongoose.connection.readyState === 1 && initPromise) {
-    return initPromise;
-  }
-
-  if (!initPromise) {
-    initPromise = (async () => {
-      if (mongoose.connection.readyState !== 1) {
-        await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
-      }
+  if (cache.conn && mongoose.connection.readyState === 1) {
+    if (!cache.seeded) {
       await ensureDefaultWarden();
-    })().catch((err) => {
-      initPromise = null;
-      throw err;
-    });
+      cache.seeded = true;
+    }
+    return cache.conn;
   }
 
-  return initPromise;
+  if (!cache.promise || mongoose.connection.readyState === 0) {
+    cache.promise = mongoose
+      .connect(uri, {
+        serverSelectionTimeoutMS: 5000,
+        maxPoolSize: 10,
+      })
+      .catch((err) => {
+        cache.promise = null;
+        cache.conn = null;
+        throw err;
+      });
+  }
+
+  cache.conn = await cache.promise;
+  if (!cache.seeded) {
+    await ensureDefaultWarden();
+    cache.seeded = true;
+  }
+  return cache.conn;
 }
 
-export default async function handler(req: Request, res: Response) {
+const app = express();
+const apiApp = createApp();
+
+app.use(async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    await ensureReady();
-    return app(req, res);
+    await ensureDatabaseAndWarden();
+    next();
   } catch (err) {
     console.error('[Serverless Init Error]', err);
     res.status(500).json({
@@ -44,4 +71,8 @@ export default async function handler(req: Request, res: Response) {
           : 'Database connection failed. Check MONGODB_URI.',
     });
   }
-}
+});
+
+app.use(apiApp);
+
+export default app;

@@ -1,6 +1,7 @@
 import { BuildingResponse, NotificationItem, PaymentDueItem, Warden } from '../types';
 
 const TOKEN_KEY = 'hbt_warden_token';
+const API_BASE_URL = (import.meta.env.VITE_API_URL ?? '').replace(/\/+$/, '');
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -24,7 +25,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
   if (!res.ok) {
     throw new Error(data.error || 'Could not complete that step. Please try again.');

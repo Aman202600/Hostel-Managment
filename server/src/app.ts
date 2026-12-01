@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import { env } from './config/env.js';
 import { authRouter } from './routes/auth.js';
 import { buildingRouter } from './routes/building.js';
 import { floorsRouter } from './routes/floors.js';
@@ -21,10 +22,52 @@ function resolveClientDist(): string | null {
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ?? null;
 }
 
+function buildAllowedOrigins(): Set<string> {
+  const origins = new Set<string>([
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:4000',
+    'http://127.0.0.1:4000',
+    ...env.corsOrigins,
+  ]);
+
+  for (const host of [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
+    if (host) {
+      origins.add(`https://${host.replace(/^https?:\/\//, '').replace(/\/+$/, '')}`);
+    }
+  }
+
+  return origins;
+}
+
 export function createApp() {
   const app = express();
+  const allowedOrigins = buildAllowedOrigins();
+  const allowAll = env.corsOrigins.includes('*');
 
-  app.use(cors());
+  app.use(
+    cors({
+      origin(origin, callback) {
+        if (!origin || allowAll) {
+          callback(null, true);
+          return;
+        }
+        const normalized = origin.replace(/\/+$/, '');
+        if (allowedOrigins.has(normalized)) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error(`Origin ${origin} is not allowed by CORS`));
+      },
+      credentials: true,
+      methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+    })
+  );
   app.use(express.json());
 
   app.get('/.well-known/appspecific/com.chrome.devtools.json', (_req, res) => {
@@ -58,7 +101,7 @@ export function createApp() {
       res.json({
         name: 'Hostel Bed Tracker API',
         status: 'ok',
-        frontendUrl: 'http://localhost:5173',
+        ...(env.clientUrl ? { frontendUrl: env.clientUrl } : {}),
       });
     });
   }

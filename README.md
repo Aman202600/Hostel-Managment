@@ -6,8 +6,8 @@ Visual-first hostel room, bed, and monthly payment tracker built for hostel ward
 
 1. Install dependencies:
    ```bash
-   npm --prefix server install
-   npm --prefix client install
+   cd server && npm install
+   cd ../client && npm install
    ```
 2. Start the backend API (`http://localhost:4000`):
    ```bash
