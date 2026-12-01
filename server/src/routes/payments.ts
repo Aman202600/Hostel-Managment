@@ -84,3 +84,13 @@ paymentsRouter.post('/notifications/run', requireWarden, async (_req, res) => {
   const result = await runDailyPaymentJob();
   res.json(result);
 });
+
+paymentsRouter.get('/cron/daily-payments', async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET;
+  if (cronSecret && req.headers.authorization !== `Bearer ${cronSecret}`) {
+    res.status(401).json({ error: 'Unauthorized cron request.' });
+    return;
+  }
+  const result = await runDailyPaymentJob();
+  res.json(result);
+});

@@ -10,7 +10,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "hostel-bed-tracker": "file:..",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

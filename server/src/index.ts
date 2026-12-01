@@ -1,5 +1,4 @@
 import mongoose from 'mongoose';
-import { MongoMemoryServer } from 'mongodb-memory-server';
 import { env } from './config/env.js';
 import { createApp } from './app.js';
 import { ensureDefaultWarden } from './routes/auth.js';
@@ -11,6 +10,7 @@ async function connectDatabase() {
     console.log(`[DB] Connected to MongoDB at ${env.mongodbUri}`);
   } catch {
     console.warn('[DB] Local MongoDB unavailable; starting in-memory MongoDB for this session.');
+    const { MongoMemoryServer } = await import('mongodb-memory-server');
     const memServer = await MongoMemoryServer.create();
     const uri = memServer.getUri();
     await mongoose.connect(uri);

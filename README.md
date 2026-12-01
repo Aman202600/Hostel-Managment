@@ -26,3 +26,12 @@ Visual-first hostel room, bed, and monthly payment tracker built for hostel ward
 npm test
 npm run build
 ```
+
+## Vercel Deployment
+
+- Configured via `vercel.json` and `api/index.ts` (builds `client/dist` and routes `/api/*` to the Express serverless handler).
+- Set these Environment Variables in Vercel Project Settings:
+  - `MONGODB_URI` (MongoDB Atlas connection string — required in serverless)
+  - `JWT_SECRET` (random secret string)
+  - `CRON_SECRET` (optional secret for `/api/cron/daily-payments`)
+
