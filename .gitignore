@@ -7,13 +7,9 @@ server/dist/
 client/dist/
 *.tsbuildinfo
 
-# Environment variables (keep .env.example)
+# Environment variables
 .env
 .env.*
-!.env.example
-server/.env
-server/.env.*
-!server/.env.example
 
 # Logs and OS files
 *.log
