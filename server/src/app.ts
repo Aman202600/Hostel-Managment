@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import express, { Request, Response, NextFunction } from 'express';
+import express, { Request, RequestHandler, Response, NextFunction } from 'express';
 import cors from 'cors';
 import { env } from './config/env.js';
 import { authRouter } from './routes/auth.js';
@@ -13,13 +12,16 @@ import { paymentsRouter } from './routes/payments.js';
 import { undoRouter } from './routes/undo.js';
 
 function resolveClientDist(): string | null {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  if (process.env.VERCEL) return null;
   const candidates = [
-    path.resolve(currentDir, '../../client/dist'),
     path.resolve(process.cwd(), '../client/dist'),
     path.resolve(process.cwd(), 'client/dist'),
   ];
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ?? null;
+}
+
+export interface CreateAppOptions {
+  beforeRoutes?: RequestHandler;
 }
 
 function buildAllowedOrigins(): Set<string> {
@@ -44,7 +46,7 @@ function buildAllowedOrigins(): Set<string> {
   return origins;
 }
 
-export function createApp() {
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   const allowedOrigins = buildAllowedOrigins();
   const allowAll = env.corsOrigins.includes('*');
@@ -69,6 +71,10 @@ export function createApp() {
     })
   );
   app.use(express.json());
+
+  if (options.beforeRoutes) {
+    app.use(options.beforeRoutes);
+  }
 
   app.get('/.well-known/appspecific/com.chrome.devtools.json', (_req, res) => {
     res.status(204).end();

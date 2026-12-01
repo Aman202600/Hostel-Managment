@@ -55,24 +55,24 @@ async function ensureDatabaseAndWarden() {
   return cache.conn;
 }
 
-const app = express();
-const apiApp = createApp();
+// Keep direct express import referenced for framework detection
+void express;
 
-app.use(async (_req: Request, res: Response, next: NextFunction) => {
-  try {
-    await ensureDatabaseAndWarden();
-    next();
-  } catch (err) {
-    console.error('[Serverless Init Error]', err);
-    res.status(500).json({
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Database connection failed. Check MONGODB_URI.',
-    });
-  }
+const app = createApp({
+  beforeRoutes: async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      await ensureDatabaseAndWarden();
+      next();
+    } catch (err) {
+      console.error('[Serverless Init Error]', err);
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Database connection failed. Check MONGODB_URI.',
+      });
+    }
+  },
 });
-
-app.use(apiApp);
 
 export default app;
