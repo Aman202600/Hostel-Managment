@@ -66,7 +66,7 @@ describe('Hostel Bed Tracker API & server rules', () => {
       .post('/api/auth/register')
       .send({ name: 'Aman', username: 'm', password: 'secret' });
     expect(shortReg.status).toBe(400);
-    expect(shortReg.body.error).toBe('Username must be at least 3 characters.');
+    expect(shortReg.body.error).toBe('Username must be between 3 and 64 characters.');
 
     // Wrong password returns 401
     const badLogin = await request(app)
@@ -231,13 +231,46 @@ describe('Hostel Bed Tracker API & server rules', () => {
     expect(rolloverRes.rolledOverCount).toBeGreaterThanOrEqual(1);
   });
 
-  it('serves health check with CORS headers and runs cron payment endpoint', async () => {
+  it('serves health check with CORS headers, request IDs, 404s, invalid tokens, and DB-unavailable handling', async () => {
     const healthRes = await request(app)
       .get('/api/health')
       .set('Origin', 'http://localhost:5173');
     expect(healthRes.status).toBe(200);
     expect(healthRes.body.status).toBe('ok');
     expect(healthRes.headers['access-control-allow-origin']).toBe('http://localhost:5173');
+    expect(healthRes.headers['x-request-id']).toBeTruthy();
+
+    const dbHealthRes = await request(app).get('/api/health/db');
+    expect(dbHealthRes.status).toBe(200);
+    expect(dbHealthRes.body.db).toBe('connected');
+
+    const invalidTokenRes = await request(app)
+      .get('/api/building')
+      .set('Authorization', 'Bearer invalid-token');
+    expect(invalidTokenRes.status).toBe(401);
+
+    const missingFieldsRes = await request(app)
+      .post('/api/auth/register')
+      .send({ name: '', username: '', password: '' });
+    expect(missingFieldsRes.status).toBe(400);
+
+    const shortPasswordRes = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Aman', username: 'aman2', password: '12' });
+    expect(shortPasswordRes.status).toBe(400);
+
+    const notFoundRes = await request(app).get('/api/does-not-exist');
+    expect(notFoundRes.status).toBe(404);
+    expect(notFoundRes.body.error).toBe('API route not found.');
+
+    const unavailableApp = createApp({
+      checkDatabase: async () => {
+        throw new Error('Simulated DB outage');
+      },
+    });
+    const dbDownRes = await request(unavailableApp).get('/api/health/db');
+    expect(dbDownRes.status).toBe(503);
+    expect(dbDownRes.body.error).toBe('Database connection unavailable.');
 
     const cronRes = await request(app).get('/api/cron/daily-payments');
     expect(cronRes.status).toBe(200);

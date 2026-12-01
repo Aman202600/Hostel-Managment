@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { Request, RequestHandler, Response, NextFunction } from 'express';
@@ -11,6 +12,10 @@ import { roomsRouter } from './routes/rooms.js';
 import { bedsRouter } from './routes/beds.js';
 import { paymentsRouter } from './routes/payments.js';
 import { undoRouter } from './routes/undo.js';
+
+interface RequestWithId extends Request {
+  requestId?: string;
+}
 
 function resolveClientDist(): string | null {
   if (process.env.VERCEL) return null;
@@ -53,6 +58,31 @@ export function createApp(options: CreateAppOptions = {}) {
   const allowedOrigins = buildAllowedOrigins();
   const allowAll = env.corsOrigins.includes('*');
 
+  app.use((req: RequestWithId, res: Response, next: NextFunction) => {
+    const incomingId = req.headers['x-request-id'];
+    const requestId =
+      typeof incomingId === 'string' && incomingId.trim() ? incomingId.trim() : randomUUID();
+    req.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+
+    const start = performance.now();
+    res.on('finish', () => {
+      if (process.env.VITEST) return;
+      const durationMs = Math.round((performance.now() - start) * 100) / 100;
+      console.info(
+        JSON.stringify({
+          level: 'info',
+          requestId,
+          method: req.method,
+          path: req.originalUrl,
+          status: res.statusCode,
+          durationMs,
+        })
+      );
+    });
+    next();
+  });
+
   app.use(
     cors({
       origin(origin, callback) {
@@ -69,7 +99,7 @@ export function createApp(options: CreateAppOptions = {}) {
       },
       credentials: true,
       methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
     })
   );
   app.use(express.json());
@@ -78,7 +108,7 @@ export function createApp(options: CreateAppOptions = {}) {
     res.status(204).end();
   });
 
-  // Lightweight process health check (does not fail if DB is still warming up)
+  // Lightweight health check (succeeds even while DB warms up)
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
@@ -89,7 +119,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   // Database connectivity check (returns 503 if MongoDB is unreachable)
-  app.get('/api/health/db', async (_req, res) => {
+  app.get('/api/health/db', async (req: RequestWithId, res: Response) => {
     try {
       if (options.checkDatabase) {
         await options.checkDatabase();
@@ -100,7 +130,17 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       res.json({ status: 'ok', db: 'connected' });
     } catch (err) {
-      console.error('[Health DB Error]', err instanceof Error ? err.message : err);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          requestId: req.requestId,
+          method: req.method,
+          path: req.originalUrl,
+          status: 503,
+          errorCategory: 'DATABASE_UNAVAILABLE',
+          message: err instanceof Error ? err.message : 'Database check failed',
+        })
+      );
       res.status(503).json({
         status: 'error',
         db: 'disconnected',
@@ -141,38 +181,64 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   }
 
-  app.use((err: Error & { code?: number; status?: number }, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof SyntaxError && 'body' in err) {
-      res.status(400).json({ error: 'Invalid request body format.' });
-      return;
-    }
-    if (err.message?.startsWith('CORS_DENIED:')) {
-      res.status(403).json({ error: 'Request origin is not allowed.' });
-      return;
-    }
-    if (err.code === 11000) {
-      res.status(409).json({ error: 'A record with these details already exists.' });
-      return;
-    }
-    if (err.name === 'ValidationError' || err.name === 'CastError') {
-      res.status(400).json({ error: 'Invalid input data. Please check your details.' });
-      return;
-    }
-    if (
-      err.name === 'MongoServerSelectionError' ||
-      err.name === 'MongooseServerSelectionError' ||
-      err.name === 'MongoNetworkError'
-    ) {
-      console.error('[MongoDB Error]', err.message);
-      res.status(503).json({
-        error: 'Database connection unavailable. Please try again in a moment.',
-      });
-      return;
-    }
+  app.use(
+    (
+      err: Error & { code?: number; status?: number },
+      req: RequestWithId,
+      res: Response,
+      _next: NextFunction
+    ) => {
+      let status = 500;
+      let errorCategory = 'INTERNAL_ERROR';
+      let clientMessage = 'Something went wrong on our side. Please try again.';
 
-    console.error('[API Error]', err.name, err.message);
-    res.status(500).json({ error: 'Something went wrong on our side. Please try again.' });
-  });
+      if (err instanceof SyntaxError && 'body' in err) {
+        status = 400;
+        errorCategory = 'INVALID_JSON';
+        clientMessage = 'Invalid request body format.';
+      } else if (err.message?.startsWith('CORS_DENIED:')) {
+        status = 403;
+        errorCategory = 'CORS_DENIED';
+        clientMessage = 'Request origin is not allowed.';
+      } else if (err.name === 'ConfigError') {
+        status = 500;
+        errorCategory = 'CONFIGURATION_ERROR';
+        clientMessage = 'Server authentication is not configured. Contact support.';
+      } else if (err.code === 11000) {
+        status = 409;
+        errorCategory = 'DUPLICATE_KEY';
+        clientMessage = 'A record with these details already exists.';
+      } else if (err.name === 'ValidationError' || err.name === 'CastError') {
+        status = 400;
+        errorCategory = 'VALIDATION_ERROR';
+        clientMessage = 'Invalid input data. Please check your details.';
+      } else if (
+        err.name === 'MongoServerSelectionError' ||
+        err.name === 'MongooseServerSelectionError' ||
+        err.name === 'MongoNetworkError' ||
+        err.name === 'MongoAPIError'
+      ) {
+        status = 503;
+        errorCategory = 'DATABASE_ERROR';
+        clientMessage = 'Database connection unavailable. Please try again in a moment.';
+      }
+
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          requestId: req.requestId,
+          method: req.method,
+          path: req.originalUrl,
+          status,
+          errorCategory,
+          message: err.message,
+          stack: err.stack,
+        })
+      );
+
+      res.status(status).json({ error: clientMessage });
+    }
+  );
 
   return app;
 }

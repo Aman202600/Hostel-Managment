@@ -13,8 +13,19 @@ export interface AuthenticatedRequest extends Request {
   warden?: AuthWarden;
 }
 
+export function assertJwtConfig(): string {
+  const secret = (process.env.JWT_SECRET ?? '').trim() || env.jwtSecret;
+  if (!secret) {
+    const err = new Error('JWT_SECRET environment variable is missing.');
+    err.name = 'ConfigError';
+    throw err;
+  }
+  return secret;
+}
+
 export function signWardenToken(warden: AuthWarden): string {
-  return jwt.sign(warden, env.jwtSecret, { expiresIn: '30d' });
+  const secret = assertJwtConfig();
+  return jwt.sign(warden, secret, { expiresIn: '30d' });
 }
 
 export function requireWarden(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -26,14 +37,19 @@ export function requireWarden(req: AuthenticatedRequest, res: Response, next: Ne
 
   const token = header.slice('Bearer '.length).trim();
   try {
-    const decoded = jwt.verify(token, env.jwtSecret) as AuthWarden;
+    const secret = assertJwtConfig();
+    const decoded = jwt.verify(token, secret) as AuthWarden;
     if (decoded.role !== 'warden') {
       res.status(403).json({ error: 'Only wardens can access this.' });
       return;
     }
     req.warden = decoded;
     next();
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.name === 'ConfigError') {
+      next(err);
+      return;
+    }
     res.status(401).json({ error: 'Your session expired. Please sign in again.' });
   }
 }

@@ -10,7 +10,6 @@
       "root": "server",
       "framework": "express",
       "buildCommand": "npm run build",
-      "outputDirectory": "dist",
       "entrypoint": "dist/serverless.js"
     }
   },
