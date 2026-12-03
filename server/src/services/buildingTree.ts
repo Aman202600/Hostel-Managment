@@ -1,12 +1,18 @@
+import { ClientSession } from 'mongoose';
 import { Building } from '../models/Building.js';
 import { Floor } from '../models/Floor.js';
 import { Room } from '../models/Room.js';
 import { Bed, IBed } from '../models/Bed.js';
 import { AuditLog } from '../models/AuditLog.js';
 import { AuthWarden } from '../middleware/auth.js';
+import { getEnv } from '../config/env.js';
+import { sessionOpts } from './db.js';
 import { evaluatePaymentStatus, getTodayCalendarDate, toCalendarKey } from './paymentWindow.js';
 
-export function serializeBed(bed: IBed, today: Date = getTodayCalendarDate()) {
+export function serializeBed(
+  bed: IBed,
+  today: Date = getTodayCalendarDate(new Date(), getEnv().cronTimezone)
+) {
   const base = {
     id: bed._id.toString(),
     roomId: bed.roomId.toString(),
@@ -33,8 +39,11 @@ export function serializeBed(bed: IBed, today: Date = getTodayCalendarDate()) {
   return base;
 }
 
-export async function getBuildingPayload() {
-  const building = await Building.findOne({});
+export async function getBuildingPayload(buildingId?: string, session?: ClientSession) {
+  const building = buildingId
+    ? await Building.findById(buildingId, null, sessionOpts(session))
+    : await Building.findOne({}, null, sessionOpts(session));
+
   if (!building) {
     return {
       building: null,
@@ -42,11 +51,12 @@ export async function getBuildingPayload() {
     };
   }
 
-  const today = getTodayCalendarDate();
+  const today = getTodayCalendarDate(new Date(), getEnv().cronTimezone);
+  const opts = sessionOpts(session);
   const [floors, rooms, beds] = await Promise.all([
-    Floor.find({ buildingId: building._id }).sort({ order: 1, createdAt: 1 }),
-    Room.find({ buildingId: building._id }).sort({ order: 1, createdAt: 1 }),
-    Bed.find({ buildingId: building._id }).sort({ number: 1 }),
+    Floor.find({ buildingId: building._id }, null, opts).sort({ order: 1, createdAt: 1 }),
+    Room.find({ buildingId: building._id }, null, opts).sort({ order: 1, createdAt: 1 }),
+    Bed.find({ buildingId: building._id }, null, opts).sort({ number: 1 }),
   ]);
 
   const bedsByRoom = new Map<string, ReturnType<typeof serializeBed>[]>();
@@ -57,14 +67,17 @@ export async function getBuildingPayload() {
     bedsByRoom.set(key, arr);
   }
 
-  const roomsByFloor = new Map<string, Array<{
-    id: string;
-    floorId: string;
-    name: string;
-    order: number;
-    bedCount: number;
-    beds: ReturnType<typeof serializeBed>[];
-  }>>();
+  const roomsByFloor = new Map<
+    string,
+    Array<{
+      id: string;
+      floorId: string;
+      name: string;
+      order: number;
+      bedCount: number;
+      beds: ReturnType<typeof serializeBed>[];
+    }>
+  >();
 
   for (const room of rooms) {
     const key = room.floorId.toString();
@@ -95,25 +108,33 @@ export async function getBuildingPayload() {
   };
 }
 
-export async function recordAudit(params: {
-  buildingId: string;
-  warden: AuthWarden;
-  action: string;
-  summary: string;
-  beforeState: unknown;
-  afterState: unknown;
-  undoPayload: Record<string, unknown>;
-}) {
-  const log = await AuditLog.create({
-    buildingId: params.buildingId,
-    wardenId: params.warden.id,
-    wardenName: params.warden.name,
-    action: params.action,
-    summary: params.summary,
-    beforeState: params.beforeState,
-    afterState: params.afterState,
-    undoPayload: params.undoPayload,
-    undone: false,
-  });
+export async function recordAudit(
+  params: {
+    buildingId: string;
+    warden: AuthWarden;
+    action: string;
+    summary: string;
+    beforeState: unknown;
+    afterState: unknown;
+    undoPayload: Record<string, unknown>;
+  },
+  session?: ClientSession
+) {
+  const [log] = await AuditLog.create(
+    [
+      {
+        buildingId: params.buildingId,
+        wardenId: params.warden.id,
+        wardenName: params.warden.name,
+        action: params.action,
+        summary: params.summary,
+        beforeState: params.beforeState,
+        afterState: params.afterState,
+        undoPayload: params.undoPayload,
+        undone: false,
+      },
+    ],
+    sessionOpts(session)
+  );
   return log._id.toString();
 }

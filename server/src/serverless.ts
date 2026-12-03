@@ -1,12 +1,18 @@
-import express, { NextFunction, Request, Response } from 'express';
+import { NextFunction, Request, Response } from 'express';
 import mongoose from 'mongoose';
+import {
+  assertDatabaseConfig,
+  assertJwtConfigValue,
+  getEnv,
+} from './config/env.js';
 import { createApp } from './createApp.js';
 import { ensureDefaultWarden } from './routes/auth.js';
 
 interface MongooseCache {
   conn: typeof mongoose | null;
   promise: Promise<typeof mongoose> | null;
-  seeded: boolean;
+  seededPromise: Promise<void> | null;
+  listenersAttached: boolean;
 }
 
 const globalForMongoose = globalThis as typeof globalThis & {
@@ -16,35 +22,54 @@ const globalForMongoose = globalThis as typeof globalThis & {
 const cache: MongooseCache = globalForMongoose.__hbtMongooseCache ?? {
   conn: null,
   promise: null,
-  seeded: false,
+  seededPromise: null,
+  listenersAttached: false,
 };
 globalForMongoose.__hbtMongooseCache = cache;
 
-export async function ensureDatabaseAndWarden() {
-  const uri = process.env.MONGODB_URI;
-  if (!uri) {
-    throw new Error('MONGODB_URI environment variable is not set.');
-  }
+function attachConnectionListeners() {
+  if (cache.listenersAttached) return;
+  cache.listenersAttached = true;
 
-  if (uri.includes('127.0.0.1') || uri.includes('localhost')) {
-    if (process.env.VERCEL) {
-      throw new Error('Production MONGODB_URI must point to MongoDB Atlas, not localhost.');
+  mongoose.connection.on('disconnected', () => {
+    cache.conn = null;
+    cache.promise = null;
+  });
+
+  mongoose.connection.on('error', () => {
+    if (mongoose.connection.readyState !== 1) {
+      cache.conn = null;
+      cache.promise = null;
     }
-  }
+  });
+}
 
-  if (cache.conn && mongoose.connection.readyState === 1) {
-    if (!cache.seeded) {
-      await ensureDefaultWarden();
-      cache.seeded = true;
+export async function ensureDatabase(): Promise<typeof mongoose> {
+  const uri = assertDatabaseConfig();
+  assertJwtConfigValue();
+  attachConnectionListeners();
+
+  if (cache.conn) {
+    if (mongoose.connection.readyState === 1) {
+      return cache.conn;
     }
-    return cache.conn;
+    cache.conn = null;
+    cache.promise = null;
   }
 
-  if (!cache.promise || mongoose.connection.readyState === 0) {
+  if (mongoose.connection.readyState === 3) {
+    await mongoose.disconnect().catch(() => undefined);
+  }
+
+  if (!cache.promise) {
     cache.promise = mongoose
       .connect(uri, {
         serverSelectionTimeoutMS: 5000,
         maxPoolSize: 10,
+      })
+      .then((conn) => {
+        cache.conn = conn;
+        return conn;
       })
       .catch((err) => {
         cache.promise = null;
@@ -53,30 +78,38 @@ export async function ensureDatabaseAndWarden() {
       });
   }
 
-  cache.conn = await cache.promise;
-  if (!cache.seeded) {
-    await ensureDefaultWarden();
-    cache.seeded = true;
-  }
-  return cache.conn;
+  return await cache.promise;
 }
 
-void express;
+export async function ensureDatabaseAndWarden(): Promise<typeof mongoose> {
+  const conn = await ensureDatabase();
+
+  const currentEnv = getEnv();
+  if (!currentEnv.isProduction && currentEnv.allowDemoSeed) {
+    if (!cache.seededPromise) {
+      cache.seededPromise = ensureDefaultWarden().catch((err) => {
+        cache.seededPromise = null;
+        throw err;
+      });
+    }
+    await cache.seededPromise;
+  }
+
+  return conn;
+}
 
 const app = createApp({
-  beforeRoutes: async (_req: Request, res: Response, next: NextFunction) => {
+  beforeRoutes: async (_req: Request, _res: Response, next: NextFunction) => {
     try {
       await ensureDatabaseAndWarden();
       next();
     } catch (err) {
-      console.error('[Serverless DB Init Error]', err instanceof Error ? err.message : err);
-      res.status(503).json({
-        error: 'Could not connect to the database. Please try again in a moment.',
-      });
+      // Forward ConfigError (500) and Mongo connection errors (503) to centralized error middleware
+      next(err);
     }
   },
   checkDatabase: async () => {
-    await ensureDatabaseAndWarden();
+    await ensureDatabase();
   },
 });
 

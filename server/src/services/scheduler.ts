@@ -9,7 +9,7 @@ import {
   shouldRolloverPaidCycle,
 } from './paymentWindow.js';
 import { createDefaultNotifiers, Notifier } from './notifiers.js';
-import { env } from '../config/env.js';
+import { assertCronConfig, getEnv } from '../config/env.js';
 
 export interface DailyJobResult {
   runDateKey: string;
@@ -17,28 +17,64 @@ export interface DailyJobResult {
   digestsSent: number;
 }
 
+export interface RunDailyJobOptions {
+  notifiers?: Notifier[];
+  today?: Date;
+  buildingId?: string;
+}
+
 /**
  * Runs the morning rollover + reminder check for a given calendar date (defaults to today IST).
- * 1. Rolls forward dueDate by 1 month and resets paid=false for any paid resident whose dueDate passed.
- * 2. Builds the 3-day window reminder digest per building and sends to all registered notifiers.
+ * 1. Atomically rolls forward dueDate by 1 month and resets paid=false for paid residents whose dueDate passed.
+ * 2. Builds the 3-day window reminder digest per building and dispatches idempotently.
  */
 export async function runDailyPaymentJob(
-  notifiers: Notifier[] = createDefaultNotifiers(),
-  today: Date = getTodayCalendarDate(new Date(), env.cronTimezone)
+  notifiersOrOptions: Notifier[] | RunDailyJobOptions = createDefaultNotifiers(),
+  todayArg?: Date
 ): Promise<DailyJobResult> {
-  const permanentBeds = await Bed.find({ status: 'PERMANENT', dueDate: { $ne: null } });
+  const currentEnv = getEnv();
+  const options: RunDailyJobOptions = Array.isArray(notifiersOrOptions)
+    ? { notifiers: notifiersOrOptions, today: todayArg }
+    : notifiersOrOptions;
+
+  const notifiers = options.notifiers ?? createDefaultNotifiers();
+  const today = options.today ?? getTodayCalendarDate(new Date(), currentEnv.cronTimezone);
+  const buildingFilter = options.buildingId ? { buildingId: options.buildingId } : {};
+
+  const permanentBeds = await Bed.find({
+    ...buildingFilter,
+    status: 'PERMANENT',
+    dueDate: { $ne: null },
+  });
 
   let rolledOverCount = 0;
   for (const bed of permanentBeds) {
     if (bed.dueDate && bed.payDay && shouldRolloverPaidCycle(bed.dueDate, bed.paid, today)) {
-      bed.dueDate = rollDueDateForwardOneMonth(bed.dueDate, bed.payDay);
-      bed.paid = false;
-      await bed.save();
-      rolledOverCount += 1;
+      const nextDueDate = rollDueDateForwardOneMonth(bed.dueDate, bed.payDay);
+      const updateResult = await Bed.updateOne(
+        {
+          _id: bed._id,
+          status: 'PERMANENT',
+          paid: true,
+          dueDate: bed.dueDate,
+        },
+        {
+          $set: {
+            dueDate: nextDueDate,
+            paid: false,
+          },
+        }
+      );
+      if (updateResult.modifiedCount === 1) {
+        rolledOverCount += 1;
+      }
     }
   }
 
-  const buildings = await Building.find({});
+  const buildings = options.buildingId
+    ? await Building.find({ _id: options.buildingId })
+    : await Building.find({});
+
   let digestsSent = 0;
 
   for (const building of buildings) {
@@ -67,8 +103,20 @@ export async function runDailyPaymentJob(
         buildingId: building._id.toString(),
         buildingName: building.name,
       };
-      await Promise.all(notifiers.map((n) => n.sendPaymentDigest(buildingDigest)));
-      digestsSent += 1;
+
+      const inAppNotifier = notifiers.find((n) => n.channel === 'in-app');
+      const otherNotifiers = notifiers.filter((n) => n.channel !== 'in-app');
+
+      let recordedInApp = true;
+      if (inAppNotifier) {
+        const res = await inAppNotifier.sendPaymentDigest(buildingDigest);
+        recordedInApp = res !== false;
+      }
+
+      if (recordedInApp) {
+        await Promise.all(otherNotifiers.map((n) => n.sendPaymentDigest(buildingDigest)));
+        digestsSent += 1;
+      }
     }
   }
 
@@ -86,15 +134,20 @@ export function startPaymentScheduler(): ScheduledTask {
     return activeTask;
   }
 
+  const currentEnv = getEnv();
+  if (currentEnv.isProduction) {
+    assertCronConfig();
+  }
+
   activeTask = cron.schedule(
-    env.cronSchedule,
+    currentEnv.cronSchedule,
     () => {
       void runDailyPaymentJob().catch((err) => {
         console.error('[Scheduler] Payment reminder job failed:', err);
       });
     },
     {
-      timezone: env.cronTimezone,
+      timezone: currentEnv.cronTimezone,
     }
   );
 

@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import mongoose from 'mongoose';
+import jwt from 'jsonwebtoken';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
 import { createApp } from '../app.js';
@@ -7,6 +8,7 @@ import { ensureDefaultWarden } from '../routes/auth.js';
 import { runDailyPaymentJob } from '../services/scheduler.js';
 import { makeCalendarDate } from '../services/paymentWindow.js';
 import { NotificationLog } from '../models/NotificationLog.js';
+import { Warden } from '../models/Warden.js';
 
 let mongod: MongoMemoryServer;
 const app = createApp();
@@ -20,6 +22,8 @@ async function loginDefaultWarden(): Promise<string> {
 }
 
 describe('Hostel Bed Tracker API & server rules', () => {
+  const originalEnv = { ...process.env };
+
   beforeAll(async () => {
     mongod = await MongoMemoryServer.create();
     await mongoose.connect(mongod.getUri());
@@ -38,9 +42,14 @@ describe('Hostel Bed Tracker API & server rules', () => {
     await ensureDefaultWarden();
   });
 
-  it('supports multiple wardens and protects building routes with JWT', async () => {
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  it('supports multiple wardens with tenant isolation and protects routes with JWT', async () => {
     const unauth = await request(app).get('/api/building');
     expect(unauth.status).toBe(401);
+    expect(unauth.body.code).toBe('AUTH_REQUIRED');
 
     const reg = await request(app)
       .post('/api/auth/register')
@@ -73,9 +82,57 @@ describe('Hostel Bed Tracker API & server rules', () => {
       .post('/api/auth/login')
       .send({ username: 'warden2', password: 'wrong' });
     expect(badLogin.status).toBe(401);
+
+    // Expired JWT token returns 401
+    const expiredToken = jwt.sign(
+      {
+        id: reg.body.warden.id,
+        username: 'warden2',
+        name: 'Second Warden',
+        role: 'warden',
+      },
+      process.env.JWT_SECRET || 'hostel-bed-tracker-dev-secret-change-in-production',
+      { algorithm: 'HS256', expiresIn: '-10s' }
+    );
+    const expiredRes = await request(app)
+      .get('/api/building')
+      .set('Authorization', `Bearer ${expiredToken}`);
+    expect(expiredRes.status).toBe(401);
+    expect(expiredRes.body.code).toBe('AUTH_INVALID');
+
+    // Tenant isolation: warden 1 sets up Hostel A, warden 2 cannot see or mutate Hostel A
+    const token1 = await loginDefaultWarden();
+    const setup1 = await request(app)
+      .post('/api/setup')
+      .set('Authorization', `Bearer ${token1}`)
+      .send({
+        hostelName: 'Hostel Alpha',
+        floors: [{ name: 'Ground', rooms: [{ name: 'Room G1', bedCount: 2 }] }],
+      });
+    expect(setup1.status).toBe(201);
+    const hostelAFloorId = setup1.body.floors[0].id as string;
+    const hostelABedId = setup1.body.floors[0].rooms[0].beds[0].id as string;
+
+    const warden2Building = await request(app)
+      .get('/api/building')
+      .set('Authorization', `Bearer ${reg.body.token}`);
+    expect(warden2Building.status).toBe(200);
+    expect(warden2Building.body.building).toBeNull();
+
+    const crossTenantFloorPatch = await request(app)
+      .patch(`/api/floors/${hostelAFloorId}`)
+      .set('Authorization', `Bearer ${reg.body.token}`)
+      .send({ name: 'Hijacked' });
+    expect(crossTenantFloorPatch.status).toBe(404);
+
+    const crossTenantBedPatch = await request(app)
+      .patch(`/api/beds/${hostelABedId}/status`)
+      .set('Authorization', `Bearer ${reg.body.token}`)
+      .send({ status: 'PERMANENT', name: 'Intruder', payDay: 5 });
+    expect(crossTenantBedPatch.status).toBe(404);
   });
 
-  it('creates building from setup wizard and enforces room/bed server validation & undo', async () => {
+  it('creates building, prevents destructive setup overwrite, and enforces room/bed/undo safety', async () => {
     const token = await loginDefaultWarden();
     const auth = { Authorization: `Bearer ${token}` };
 
@@ -92,9 +149,28 @@ describe('Hostel Bed Tracker API & server rules', () => {
     expect(setupRes.status).toBe(201);
     expect(setupRes.body.floors).toHaveLength(2);
 
+    // Repeating /api/setup must NOT wipe an existing hostel
+    const overwriteSetupRes = await request(app)
+      .post('/api/setup')
+      .set(auth)
+      .send({
+        hostelName: 'Wiped Hostel',
+        floors: [{ name: 'Ground', rooms: [{ name: 'Room X', bedCount: 2 }] }],
+      });
+    expect(overwriteSetupRes.status).toBe(409);
+    expect(overwriteSetupRes.body.code).toBe('BUILDING_ALREADY_EXISTS');
+
     const groundFloor = setupRes.body.floors[0];
     const roomG1 = groundFloor.rooms[0];
     const bed3 = roomG1.beds[2];
+
+    // Floor creation
+    const addFloorRes = await request(app)
+      .post('/api/floors')
+      .set(auth)
+      .send({ name: 'Terrace' });
+    expect(addFloorRes.status).toBe(201);
+    expect(addFloorRes.body.floors).toHaveLength(3);
 
     // Duplicate room name on same floor blocked
     const dupRes = await request(app)
@@ -111,6 +187,19 @@ describe('Hostel Bed Tracker API & server rules', () => {
       .send({ status: 'PERMANENT', name: 'Ramesh', payDay: 5 });
     expect(assignRes.status).toBe(200);
     expect(assignRes.body.floors[0].rooms[0].beds[2].status).toBe('PERMANENT');
+
+    // Update Bed 3 to another resident, then verify stale undo of the FIRST audit log is blocked (409)
+    const reassignRes = await request(app)
+      .patch(`/api/beds/${bed3.id}/status`)
+      .set(auth)
+      .send({ status: 'PERMANENT', name: 'Suresh', payDay: 10 });
+    expect(reassignRes.status).toBe(200);
+
+    const staleUndoRes = await request(app)
+      .post(`/api/undo/${assignRes.body.auditLogId}`)
+      .set(auth);
+    expect(staleUndoRes.status).toBe(409);
+    expect(staleUndoRes.body.code).toBe('STALE_UNDO');
 
     // Attempt to shrink Room G1 to 2 beds while Bed 3 is occupied -> blocked
     const shrinkBlocked = await request(app)
@@ -175,26 +264,35 @@ describe('Hostel Bed Tracker API & server rules', () => {
     expect(room31Res.body.error).toBe('Number of beds must be between 1 and 30.');
   });
 
-  it('loads demo data, marks payment received with undo, and runs daily reminder + rollover job', async () => {
+  it('loads demo data safely in dev/test, blocks demo in prod, records payments with undo, and keeps cron idempotent', async () => {
     const token = await loginDefaultWarden();
     const auth = { Authorization: `Bearer ${token}` };
+
+    // Demo loading is rejected in production
+    process.env.NODE_ENV = 'production';
+    const prodDemoRes = await request(app).post('/api/demo/load').set(auth).send({});
+    expect(prodDemoRes.status).toBe(403);
+    process.env.NODE_ENV = originalEnv.NODE_ENV;
 
     const demoRes = await request(app).post('/api/demo/load').set(auth).send({});
     expect(demoRes.status).toBe(201);
     expect(demoRes.body.floors).toHaveLength(3);
 
+    // Demo overwrite without explicit confirmation is blocked
+    const demoOverwriteRes = await request(app).post('/api/demo/load').set(auth).send({});
+    expect(demoOverwriteRes.status).toBe(409);
+
     const dueRes = await request(app).get('/api/payments/due').set(auth);
     expect(dueRes.status).toBe(200);
     expect(dueRes.body.items).toHaveLength(4);
-    // Unpaid items come first (3 unpaid), then 1 paid
     expect(dueRes.body.items[0].paid).toBe(false);
     expect(dueRes.body.items[1].paid).toBe(false);
     expect(dueRes.body.items[2].paid).toBe(false);
     expect(dueRes.body.items[3].paid).toBe(true);
 
-    // Run scheduler today -> records an in-app notification with 3 unpaid and 1 paid
-    const jobToday = await runDailyPaymentJob();
-    expect(jobToday.digestsSent).toBe(1);
+    // Run scheduler twice concurrently/repeatedly today -> idempotent: only 1 NotificationLog created
+    const [job1, job2] = await Promise.all([runDailyPaymentJob(), runDailyPaymentJob()]);
+    expect(job1.digestsSent + job2.digestsSent).toBe(1);
 
     const logs = await NotificationLog.find({});
     expect(logs).toHaveLength(1);
@@ -225,24 +323,34 @@ describe('Hostel Bed Tracker API & server rules', () => {
     );
     expect(revertedItem.paid).toBe(false);
 
-    // Simulate a future date 10 days later -> previously paid resident whose dueDate passed rolls over
+    // Simulate a future date -> previously paid resident whose dueDate passed rolls over
     const futureDate = makeCalendarDate(2027, 1, 15);
     const rolloverRes = await runDailyPaymentJob(undefined, futureDate);
     expect(rolloverRes.rolledOverCount).toBeGreaterThanOrEqual(1);
   });
 
-  it('serves health check with CORS headers, request IDs, 404s, invalid tokens, and DB-unavailable handling', async () => {
+  it('serves health check, exposes X-Request-Id, handles malformed JSON, DB errors, and enforces cron auth', async () => {
     const healthRes = await request(app)
       .get('/api/health')
       .set('Origin', 'http://localhost:5173');
     expect(healthRes.status).toBe(200);
     expect(healthRes.body.status).toBe('ok');
     expect(healthRes.headers['access-control-allow-origin']).toBe('http://localhost:5173');
+    expect(healthRes.headers['access-control-expose-headers']).toContain('X-Request-Id');
     expect(healthRes.headers['x-request-id']).toBeTruthy();
 
     const dbHealthRes = await request(app).get('/api/health/db');
     expect(dbHealthRes.status).toBe(200);
     expect(dbHealthRes.body.db).toBe('connected');
+
+    // Malformed JSON payload returns 400 INVALID_JSON with requestId
+    const malformedRes = await request(app)
+      .post('/api/auth/login')
+      .set('Content-Type', 'application/json')
+      .send('{"username":');
+    expect(malformedRes.status).toBe(400);
+    expect(malformedRes.body.code).toBe('INVALID_JSON');
+    expect(malformedRes.body.requestId).toBeTruthy();
 
     const invalidTokenRes = await request(app)
       .get('/api/building')
@@ -256,12 +364,13 @@ describe('Hostel Bed Tracker API & server rules', () => {
 
     const shortPasswordRes = await request(app)
       .post('/api/auth/register')
-      .send({ name: 'Aman', username: 'aman2', password: '12' });
+      .send({ name: 'Aman', username: 'aman2', password: '12345' });
     expect(shortPasswordRes.status).toBe(400);
 
     const notFoundRes = await request(app).get('/api/does-not-exist');
     expect(notFoundRes.status).toBe(404);
     expect(notFoundRes.body.error).toBe('API route not found.');
+    expect(notFoundRes.body.code).toBe('NOT_FOUND');
 
     const unavailableApp = createApp({
       checkDatabase: async () => {
@@ -271,9 +380,32 @@ describe('Hostel Bed Tracker API & server rules', () => {
     const dbDownRes = await request(unavailableApp).get('/api/health/db');
     expect(dbDownRes.status).toBe(503);
     expect(dbDownRes.body.error).toBe('Database connection unavailable.');
+    expect(dbDownRes.body.code).toBe('DATABASE_UNAVAILABLE');
 
-    const cronRes = await request(app).get('/api/cron/daily-payments');
-    expect(cronRes.status).toBe(200);
-    expect(cronRes.body.runDateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    // Cron rejects when CRON_SECRET is missing (503 CONFIGURATION_ERROR)
+    delete process.env.CRON_SECRET;
+    const unconfiguredCronRes = await request(app).get('/api/cron/daily-payments');
+    expect(unconfiguredCronRes.status).toBe(503);
+    expect(unconfiguredCronRes.body.code).toBe('CONFIGURATION_ERROR');
+
+    // Cron rejects wrong Bearer secret (401)
+    process.env.CRON_SECRET = 'test-cron-secret-value';
+    const unauthorizedCronRes = await request(app)
+      .get('/api/cron/daily-payments')
+      .set('Authorization', 'Bearer wrong-secret');
+    expect(unauthorizedCronRes.status).toBe(401);
+
+    // Authorized cron succeeds and duplicates remain idempotent
+    const cronRes1 = await request(app)
+      .get('/api/cron/daily-payments')
+      .set('Authorization', 'Bearer test-cron-secret-value');
+    expect(cronRes1.status).toBe(200);
+    expect(cronRes1.body.runDateKey).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    // Production must not auto-seed default warden credentials
+    await Warden.deleteMany({});
+    process.env.NODE_ENV = 'production';
+    await ensureDefaultWarden();
+    expect(await Warden.countDocuments({})).toBe(0);
   });
 });

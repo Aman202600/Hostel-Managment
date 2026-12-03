@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { PaymentDueItem } from '../types';
 import { Language, translate } from '../i18n/translations';
 import { formatShortCalendarDate } from '../utils/dates';
@@ -7,20 +7,26 @@ import { BackIcon, CheckIcon } from './ui/Icons';
 interface PaymentsScreenProps {
   items: PaymentDueItem[];
   loading: boolean;
+  error: string | null;
   busyBedId: string | null;
   lang: Language;
   onBack: () => void;
+  onRetry: () => void;
   onMarkPaid: (bedId: string) => Promise<void>;
 }
 
 export const PaymentsScreen: React.FC<PaymentsScreenProps> = ({
   items,
   loading,
+  error,
   busyBedId,
   lang,
   onBack,
+  onRetry,
   onMarkPaid,
 }) => {
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const t = (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
     translate(lang, key, vars);
 
@@ -36,6 +42,15 @@ export const PaymentsScreen: React.FC<PaymentsScreenProps> = ({
       return `${t('dueTomorrow')} (${dateText})`;
     }
     return `${t('dueInDays', { n: item.daysUntilDue })} (${dateText})`;
+  }
+
+  async function handleMarkPaidClick(bedId: string) {
+    setActionError(null);
+    try {
+      await onMarkPaid(bedId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not record payment.');
+    }
   }
 
   return (
@@ -57,9 +72,31 @@ export const PaymentsScreen: React.FC<PaymentsScreenProps> = ({
           {t('paymentsRuleText')}
         </p>
 
+        {actionError && (
+          <div
+            role="alert"
+            className="rounded-card border-2 border-alert-dangerBg bg-red-50 p-4 text-base font-bold text-alert-dangerBg"
+          >
+            {actionError}
+          </div>
+        )}
+
         {loading ? (
           <div className="rounded-card border-2 border-brand-border bg-brand-card p-6 text-center text-lg font-bold text-brand-muted">
             Loading payments...
+          </div>
+        ) : error ? (
+          <div className="space-y-4 rounded-card border-2 border-alert-dangerBg bg-red-50 p-6 text-center">
+            <p role="alert" className="text-lg font-bold text-alert-dangerBg">
+              {error}
+            </p>
+            <button
+              type="button"
+              onClick={onRetry}
+              className="min-h-[52px] rounded-card bg-brand-black px-6 text-lg font-bold text-white"
+            >
+              Try again
+            </button>
           </div>
         ) : items.length === 0 ? (
           <div className="rounded-card border-2 border-status-freeBorder bg-brand-card p-6 text-center text-xl font-bold text-status-freeText">
@@ -102,7 +139,7 @@ export const PaymentsScreen: React.FC<PaymentsScreenProps> = ({
                   <button
                     type="button"
                     disabled={busyBedId === item.bedId}
-                    onClick={() => onMarkPaid(item.bedId)}
+                    onClick={() => void handleMarkPaidClick(item.bedId)}
                     className="mt-3 flex min-h-[60px] w-full items-center justify-center gap-2 rounded-card bg-alert-okBg px-5 text-xl font-bold text-white disabled:opacity-60"
                   >
                     <CheckIcon className="h-6 w-6" />

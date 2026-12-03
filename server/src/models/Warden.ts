@@ -1,10 +1,12 @@
-import mongoose, { Schema, Document } from 'mongoose';
+import mongoose, { Schema, Document, Types } from 'mongoose';
 
 export interface IWarden extends Document {
   username: string;
   name: string;
   passwordHash: string;
   role: 'warden';
+  buildingId?: Types.ObjectId | null;
+  tenantScoped?: boolean;
   createdAt: Date;
 }
 
@@ -14,6 +16,8 @@ const WardenSchema = new Schema<IWarden>(
     name: { type: String, required: true, trim: true },
     passwordHash: { type: String, required: true },
     role: { type: String, enum: ['warden'], default: 'warden', required: true },
+    buildingId: { type: Schema.Types.ObjectId, ref: 'Building', default: null },
+    tenantScoped: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

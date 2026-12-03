@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { Warden } from '../models/Warden.js';
+import { getEnv } from '../config/env.js';
 import {
   assertJwtConfig,
   AuthenticatedRequest,
@@ -8,10 +9,29 @@ import {
   signWardenToken,
 } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 
 export const authRouter = Router();
 
-export async function ensureDefaultWarden() {
+const authRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  keyPrefix: 'auth',
+  message: 'Too many authentication attempts. Please wait a minute and try again.',
+});
+
+const USERNAME_REGEX = /^[a-z0-9._-]{3,64}$/;
+
+/**
+ * Seeds a disposable demo warden only when explicitly enabled in non-production
+ * or test environments. Never creates default credentials in production.
+ */
+export async function ensureDefaultWarden(): Promise<void> {
+  const currentEnv = getEnv();
+  if (currentEnv.isProduction || !currentEnv.allowDemoSeed) {
+    return;
+  }
+
   const count = await Warden.countDocuments({});
   if (count === 0) {
     const passwordHash = await bcrypt.hash('warden123', 10);
@@ -21,9 +41,9 @@ export async function ensureDefaultWarden() {
         name: 'Head Warden',
         passwordHash,
         role: 'warden',
+        tenantScoped: true,
       });
     } catch (err: unknown) {
-      // Safe when concurrent serverless cold starts race to seed the default warden
       if ((err as { code?: number })?.code !== 11000) {
         throw err;
       }
@@ -33,9 +53,8 @@ export async function ensureDefaultWarden() {
 
 authRouter.post(
   '/login',
+  authRateLimiter,
   asyncHandler(async (req, res) => {
-    await ensureDefaultWarden();
-
     const username = String(req.body?.username ?? '').trim().toLowerCase();
     const password = String(req.body?.password ?? '');
 
@@ -43,6 +62,8 @@ authRouter.post(
       res.status(400).json({ error: 'Enter your username and password.' });
       return;
     }
+
+    assertJwtConfig();
 
     const warden = await Warden.findOne({ username });
     if (!warden) {
@@ -70,21 +91,28 @@ authRouter.post(
 
 authRouter.post(
   '/register',
+  authRateLimiter,
   asyncHandler(async (req, res) => {
     const username = String(req.body?.username ?? '').trim().toLowerCase();
     const name = String(req.body?.name ?? '').trim();
     const password = String(req.body?.password ?? '');
 
-    if (!name) {
-      res.status(400).json({ error: 'Enter the warden name.' });
+    if (!name || name.length > 100) {
+      res.status(400).json({ error: 'Enter the warden name (1 to 100 characters).' });
       return;
     }
     if (!username || username.length < 3 || username.length > 64) {
       res.status(400).json({ error: 'Username must be between 3 and 64 characters.' });
       return;
     }
-    if (!password || password.length < 4 || password.length > 128) {
-      res.status(400).json({ error: 'Password must be at least 4 characters.' });
+    if (!USERNAME_REGEX.test(username)) {
+      res.status(400).json({
+        error: 'Username may only use letters, numbers, dots, underscores, and hyphens.',
+      });
+      return;
+    }
+    if (!password || password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
       return;
     }
 
@@ -105,6 +133,7 @@ authRouter.post(
         name,
         passwordHash,
         role: 'warden',
+        tenantScoped: true,
       });
     } catch (err: unknown) {
       if ((err as { code?: number })?.code === 11000) {
@@ -130,6 +159,6 @@ authRouter.post(
   })
 );
 
-authRouter.get('/me', requireWarden, (req: AuthenticatedRequest, res) => {
+authRouter.get('/me', asyncHandler(requireWarden), (req: AuthenticatedRequest, res) => {
   res.json({ warden: req.warden });
 });

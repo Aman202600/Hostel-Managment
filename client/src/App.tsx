@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, getStoredToken, setStoredToken } from './api/client';
+import {
+  isConfirmedSessionInvalidError as isAuthInvalidError,
+  isRequestCancelledError as isCancelledError,
+  reconcileInitialLoad,
+} from './sessionState';
 import { Language, translate } from './i18n/translations';
 import {
   Bed,
@@ -24,12 +29,14 @@ export function App() {
   const [lang, setLang] = useState<Language>('en');
   const [warden, setWarden] = useState<Warden | null>(null);
   const [booting, setBooting] = useState(true);
+  const [sessionError, setSessionError] = useState<string | null>(null);
 
   const [building, setBuilding] = useState<Building | null>(null);
   const [floors, setFloors] = useState<Floor[]>([]);
   const [selectedFloorId, setSelectedFloorId] = useState<string>('');
   const [screen, setScreen] = useState<'map' | 'payments'>('map');
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryingLoad, setRetryingLoad] = useState(false);
 
   // Active sheets / modals
   const [selectedBedInfo, setSelectedBedInfo] = useState<{ bedId: string; roomId: string } | null>(
@@ -44,12 +51,59 @@ export function App() {
   // Payments & notifications data
   const [paymentItems, setPaymentItems] = useState<PaymentDueItem[]>([]);
   const [paymentsLoading, setPaymentsLoading] = useState(false);
+  const [paymentsError, setPaymentsError] = useState<string | null>(null);
   const [busyBedId, setBusyBedId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notificationsError, setNotificationsError] = useState<string | null>(null);
 
-  // Undo toast
+  // Undo toast & global action feedback
   const [toast, setToast] = useState<{ logId: string; message: string } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+
+  const sessionVersionRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  const abortInFlight = useCallback(() => {
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
+    }
+  }, []);
+
+  const resetSessionState = useCallback(() => {
+    setWarden(null);
+    setSessionError(null);
+    setBuilding(null);
+    setFloors([]);
+    setSelectedFloorId('');
+    setScreen('map');
+    setLoadError(null);
+    setRetryingLoad(false);
+    setSelectedBedInfo(null);
+    setAddRoomOpen(false);
+    setEditRoomInfo(null);
+    setAddFloorOpen(false);
+    setEditFloorId(null);
+    setNotificationsOpen(false);
+    setPaymentItems([]);
+    setPaymentsLoading(false);
+    setPaymentsError(null);
+    setBusyBedId(null);
+    setNotifications([]);
+    setNotificationsError(null);
+    setToast(null);
+    setActionError(null);
+    setActionBusy(false);
+  }, []);
+
+  const handleSignOut = useCallback(() => {
+    sessionVersionRef.current += 1;
+    abortInFlight();
+    setStoredToken(null);
+    resetSessionState();
+    setBooting(false);
+  }, [abortInFlight, resetSessionState]);
 
   const applyBuildingState = useCallback(
     (data: { building: Building | null; floors: Floor[] }, preferredFloorId?: string) => {
@@ -68,66 +122,156 @@ export function App() {
     []
   );
 
-  const fetchAll = useCallback(async () => {
-    setLoadError(null);
-    const [bData, nData] = await Promise.all([api.getBuilding(), api.getNotifications()]);
-    applyBuildingState(bData);
-    setNotifications(nData.notifications);
-  }, [applyBuildingState]);
+  const loadNotifications = useCallback(async (expectedSession: number, signal?: AbortSignal) => {
+    try {
+      const nData = await api.getNotifications({ signal });
+      if (sessionVersionRef.current !== expectedSession) return;
+      setNotifications(nData.notifications);
+      setNotificationsError(null);
+    } catch (err) {
+      if (sessionVersionRef.current !== expectedSession || isCancelledError(err)) return;
+      if (isAuthInvalidError(err)) {
+        handleSignOut();
+        return;
+      }
+      setNotificationsError(
+        err instanceof Error ? err.message : 'Could not load reminders right now.'
+      );
+    }
+  }, [handleSignOut]);
 
-  useEffect(() => {
+  const fetchAll = useCallback(
+    async (expectedSession: number = sessionVersionRef.current, signal?: AbortSignal) => {
+      setLoadError(null);
+      setRetryingLoad(true);
+      try {
+        const [buildingResult, notificationsResult] = await Promise.allSettled([
+          api.getBuilding({ signal }),
+          api.getNotifications({ signal }),
+        ]);
+        if (sessionVersionRef.current !== expectedSession) return;
+
+        const reconciled = reconcileInitialLoad({
+          buildingResult,
+          notificationsResult,
+        });
+        if (reconciled.shouldSignOut) {
+          handleSignOut();
+          return;
+        }
+        if (reconciled.buildingData) {
+          applyBuildingState(reconciled.buildingData);
+          setLoadError(null);
+        } else if (reconciled.buildingError) {
+          setLoadError(reconciled.buildingError);
+        }
+
+        if (reconciled.notifications) {
+          setNotifications(reconciled.notifications);
+          setNotificationsError(null);
+        } else if (reconciled.notificationsError) {
+          setNotificationsError(reconciled.notificationsError);
+        }
+      } finally {
+        if (sessionVersionRef.current === expectedSession) {
+          setRetryingLoad(false);
+        }
+      }
+    },
+    [applyBuildingState, handleSignOut]
+  );
+
+  const verifySessionAndLoad = useCallback(async () => {
     const token = getStoredToken();
     if (!token) {
       setBooting(false);
       return;
     }
 
-    api
-      .me()
-      .then(async (res) => {
-        setWarden(res.warden);
-        await fetchAll();
-      })
-      .catch(() => {
-        setStoredToken(null);
-        setWarden(null);
-      })
-      .finally(() => setBooting(false));
-  }, [fetchAll]);
+    abortInFlight();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const expectedSession = sessionVersionRef.current;
+
+    setSessionError(null);
+    setBooting(true);
+    try {
+      const res = await api.me({ signal: controller.signal });
+      if (sessionVersionRef.current !== expectedSession) return;
+      setWarden(res.warden);
+      setSessionError(null);
+      await fetchAll(expectedSession, controller.signal);
+    } catch (err) {
+      if (sessionVersionRef.current !== expectedSession || isCancelledError(err)) return;
+      if (isAuthInvalidError(err)) {
+        // Only clear the stored token when the server confirms it is invalid/expired.
+        handleSignOut();
+        return;
+      }
+      setSessionError(
+        err instanceof Error
+          ? err.message
+          : 'Could not verify your session right now. Please try again.'
+      );
+    } finally {
+      if (sessionVersionRef.current === expectedSession) {
+        setBooting(false);
+      }
+    }
+  }, [abortInFlight, fetchAll, handleSignOut]);
+
+  useEffect(() => {
+    void verifySessionAndLoad();
+    return () => {
+      sessionVersionRef.current += 1;
+      abortInFlight();
+    };
+  }, [verifySessionAndLoad, abortInFlight]);
 
   const refreshPayments = useCallback(async () => {
+    const expectedSession = sessionVersionRef.current;
     setPaymentsLoading(true);
+    setPaymentsError(null);
     try {
       const res = await api.getPaymentsDue();
+      if (sessionVersionRef.current !== expectedSession) return;
       setPaymentItems(res.items);
+    } catch (err) {
+      if (sessionVersionRef.current !== expectedSession || isCancelledError(err)) return;
+      if (isAuthInvalidError(err)) {
+        handleSignOut();
+        return;
+      }
+      setPaymentsError(err instanceof Error ? err.message : 'Could not load due payments.');
     } finally {
-      setPaymentsLoading(false);
+      if (sessionVersionRef.current === expectedSession) {
+        setPaymentsLoading(false);
+      }
     }
-  }, []);
+  }, [handleSignOut]);
 
   async function handleAuthenticated(token: string, loggedInWarden: Warden) {
+    sessionVersionRef.current += 1;
+    abortInFlight();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    const expectedSession = sessionVersionRef.current;
+
+    resetSessionState();
     setStoredToken(token);
     setWarden(loggedInWarden);
     setBooting(true);
     try {
-      await fetchAll();
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Could not load hostel.');
+      await fetchAll(expectedSession, controller.signal);
     } finally {
-      setBooting(false);
+      if (sessionVersionRef.current === expectedSession) {
+        setBooting(false);
+      }
     }
   }
 
-  function handleSignOut() {
-    setStoredToken(null);
-    setWarden(null);
-    setBuilding(null);
-    setFloors([]);
-    setToast(null);
-    setScreen('map');
-  }
-
   function showUndo(logId: string | null | undefined, message: string | undefined) {
+    setActionError(null);
     if (logId && message) {
       setToast({ logId, message });
     }
@@ -169,6 +313,32 @@ export function App() {
     );
   }
 
+  if (sessionError && !warden) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-brand-surface p-6 text-center">
+        <p role="alert" className="max-w-md text-xl font-bold text-alert-dangerBg">
+          {sessionError}
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => void verifySessionAndLoad()}
+            className="min-h-[60px] rounded-card bg-brand-black px-6 text-xl font-bold text-white"
+          >
+            Try again
+          </button>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="min-h-[60px] rounded-card border-2 border-brand-outline bg-brand-card px-6 text-xl font-bold text-brand-ink"
+          >
+            {translate(lang, 'signOut')}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!warden) {
     return (
       <AuthScreen
@@ -182,14 +352,26 @@ export function App() {
   if (loadError) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-brand-surface p-6 text-center">
-        <p className="text-xl font-bold text-alert-dangerBg">{loadError}</p>
-        <button
-          type="button"
-          onClick={() => void fetchAll()}
-          className="min-h-[60px] rounded-card bg-brand-black px-6 text-xl font-bold text-white"
-        >
-          Try again
-        </button>
+        <p role="alert" className="max-w-md text-xl font-bold text-alert-dangerBg">
+          {loadError}
+        </p>
+        <div className="flex flex-wrap justify-center gap-3">
+          <button
+            type="button"
+            disabled={retryingLoad}
+            onClick={() => void fetchAll(sessionVersionRef.current)}
+            className="min-h-[60px] rounded-card bg-brand-black px-6 text-xl font-bold text-white disabled:opacity-60"
+          >
+            {retryingLoad ? 'Loading...' : 'Try again'}
+          </button>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="min-h-[60px] rounded-card border-2 border-brand-outline bg-brand-card px-6 text-xl font-bold text-brand-ink"
+          >
+            {translate(lang, 'signOut')}
+          </button>
+        </div>
       </div>
     );
   }
@@ -201,14 +383,17 @@ export function App() {
         onToggleLang={() => setLang((l) => (l === 'en' ? 'hi' : 'en'))}
         onSignOut={handleSignOut}
         onFinishSetup={async (payload) => {
+          const expectedSession = sessionVersionRef.current;
           const data = await api.setupBuilding(payload);
+          if (sessionVersionRef.current !== expectedSession) return;
           applyBuildingState(data);
         }}
         onLoadDemo={async () => {
+          const expectedSession = sessionVersionRef.current;
           const data = await api.loadDemo();
+          if (sessionVersionRef.current !== expectedSession) return;
           applyBuildingState(data);
-          const nData = await api.getNotifications();
-          setNotifications(nData.notifications);
+          await loadNotifications(expectedSession);
         }}
       />
     );
@@ -216,6 +401,22 @@ export function App() {
 
   return (
     <>
+      {actionError && (
+        <div
+          role="alert"
+          className="fixed left-4 right-4 top-4 z-50 mx-auto flex max-w-lg items-center justify-between gap-3 rounded-card border-2 border-alert-dangerBg bg-red-50 px-4 py-3 text-base font-bold text-alert-dangerBg shadow-lg"
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="min-h-[40px] shrink-0 rounded-tile border border-alert-dangerBg px-3 text-sm font-bold"
+          >
+            {translate(lang, 'close')}
+          </button>
+        </div>
+      )}
+
       {screen === 'map' ? (
         <FloorMapScreen
           building={building}
@@ -229,11 +430,25 @@ export function App() {
             setScreen('payments');
             void refreshPayments();
           }}
-          onOpenNotifications={async () => {
+          onOpenNotifications={() => {
             setNotificationsOpen(true);
+            if (notificationsError) {
+              void loadNotifications(sessionVersionRef.current);
+            }
             if (unreadCount > 0) {
-              await api.markNotificationsRead();
-              setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+              const expectedSession = sessionVersionRef.current;
+              void api
+                .markNotificationsRead()
+                .then(() => {
+                  if (sessionVersionRef.current !== expectedSession) return;
+                  setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+                })
+                .catch((err) => {
+                  if (sessionVersionRef.current !== expectedSession) return;
+                  setNotificationsError(
+                    err instanceof Error ? err.message : 'Could not update reminder status.'
+                  );
+                });
             }
           }}
           onSelectBed={(bed, room) => setSelectedBedInfo({ bedId: bed.id, roomId: room.id })}
@@ -247,18 +462,24 @@ export function App() {
         <PaymentsScreen
           items={paymentItems}
           loading={paymentsLoading}
+          error={paymentsError}
           busyBedId={busyBedId}
           lang={lang}
           onBack={() => setScreen('map')}
+          onRetry={() => void refreshPayments()}
           onMarkPaid={async (bedId) => {
+            const expectedSession = sessionVersionRef.current;
             setBusyBedId(bedId);
             try {
               const data = await api.markPaymentReceived(bedId);
+              if (sessionVersionRef.current !== expectedSession) return;
               applyBuildingState(data);
               showUndo(data.auditLogId, data.summary);
               await refreshPayments();
             } finally {
-              setBusyBedId(null);
+              if (sessionVersionRef.current === expectedSession) {
+                setBusyBedId(null);
+              }
             }
           }}
         />
@@ -273,17 +494,20 @@ export function App() {
         busy={actionBusy}
         onClose={() => setSelectedBedInfo(null)}
         onSetFree={async (bed) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.updateBedStatus(bed.id, { status: 'FREE' });
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setSelectedBedInfo(null);
             showUndo(data.auditLogId, data.summary);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
         onSavePermanent={async (bed, name, payDay) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.updateBedStatus(bed.id, {
@@ -291,14 +515,16 @@ export function App() {
               name,
               payDay,
             });
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setSelectedBedInfo(null);
             showUndo(data.auditLogId, data.summary);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
         onSaveDaily={async (bed, guestName, days) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.updateBedStatus(bed.id, {
@@ -306,22 +532,25 @@ export function App() {
               name: guestName,
               days,
             });
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setSelectedBedInfo(null);
             showUndo(data.auditLogId, data.summary);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
         onMarkPaymentReceived={async (bed) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.markPaymentReceived(bed.id);
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setSelectedBedInfo(null);
             showUndo(data.auditLogId, data.summary);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
       />
@@ -334,14 +563,16 @@ export function App() {
         busy={actionBusy}
         onClose={() => setAddRoomOpen(false)}
         onCreateRoom={async (floorId, name, bedCount) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.addRoom(floorId, name, bedCount);
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data, floorId);
             setAddRoomOpen(false);
             showUndo(data.auditLogId, `Added ${name} (${bedCount} beds)`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
       />
@@ -360,36 +591,42 @@ export function App() {
         busy={actionBusy}
         onClose={() => setEditRoomInfo(null)}
         onSaveRoom={async (roomId, name, bedCount) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.updateRoom(roomId, { name, bedCount });
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setEditRoomInfo(null);
             showUndo(data.auditLogId, `Updated ${name}`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
         onMoveRoom={async (roomId, direction) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.updateRoom(roomId, { direction });
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             showUndo(data.auditLogId, `Moved room ${direction}`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
         onDeleteRoom={async (roomId) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const deletedName = editRoomObj?.name ?? 'room';
             const data = await api.deleteRoom(roomId);
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setEditRoomInfo(null);
             showUndo(data.auditLogId, `Deleted ${deletedName}`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
       />
@@ -402,14 +639,16 @@ export function App() {
         busy={actionBusy}
         onClose={() => setAddFloorOpen(false)}
         onCreateFloor={async (name) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.addFloor(name);
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data, data.createdFloorId);
             setAddFloorOpen(false);
             showUndo(data.auditLogId, `Added ${name} floor`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
       />
@@ -423,26 +662,30 @@ export function App() {
         busy={actionBusy}
         onClose={() => setEditFloorId(null)}
         onRenameFloor={async (floorId, name) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const data = await api.updateFloor(floorId, { name });
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data, floorId);
             setEditFloorId(null);
             showUndo(data.auditLogId, `Renamed floor to ${name}`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
         onDeleteFloor={async (floorId) => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             const deletedName = editFloorObj?.name ?? 'floor';
             const data = await api.deleteFloor(floorId);
+            if (sessionVersionRef.current !== expectedSession) return;
             applyBuildingState(data);
             setEditFloorId(null);
             showUndo(data.auditLogId, `Deleted ${deletedName} floor`);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
       />
@@ -451,17 +694,23 @@ export function App() {
       <NotificationsSheet
         open={notificationsOpen}
         notifications={notifications}
+        error={notificationsError}
         lang={lang}
         busy={actionBusy}
         onClose={() => setNotificationsOpen(false)}
+        onRetry={() => loadNotifications(sessionVersionRef.current)}
         onRunNow={async () => {
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
           try {
             await api.runNotificationsNow();
+            if (sessionVersionRef.current !== expectedSession) return;
             const nData = await api.getNotifications();
+            if (sessionVersionRef.current !== expectedSession) return;
             setNotifications(nData.notifications);
+            setNotificationsError(null);
           } finally {
-            setActionBusy(false);
+            if (sessionVersionRef.current === expectedSession) setActionBusy(false);
           }
         }}
       />
@@ -473,19 +722,35 @@ export function App() {
         closeLabel={translate(lang, 'close')}
         busy={actionBusy}
         onDismiss={() => setToast(null)}
-        onUndo={async () => {
+        onUndo={() => {
           if (!toast) return;
+          const targetLogId = toast.logId;
+          const expectedSession = sessionVersionRef.current;
           setActionBusy(true);
-          try {
-            const data = await api.undo(toast.logId);
-            applyBuildingState(data);
-            setToast(null);
-            if (screen === 'payments') {
-              await refreshPayments();
-            }
-          } finally {
-            setActionBusy(false);
-          }
+          setActionError(null);
+          void api
+            .undo(targetLogId)
+            .then(async (data) => {
+              if (sessionVersionRef.current !== expectedSession) return;
+              applyBuildingState(data);
+              setToast(null);
+              if (screen === 'payments') {
+                await refreshPayments();
+              }
+            })
+            .catch((err) => {
+              if (sessionVersionRef.current !== expectedSession) return;
+              if (isAuthInvalidError(err)) {
+                handleSignOut();
+                return;
+              }
+              setActionError(err instanceof Error ? err.message : 'Could not undo that change.');
+            })
+            .finally(() => {
+              if (sessionVersionRef.current === expectedSession) {
+                setActionBusy(false);
+              }
+            });
         }}
       />
     </>

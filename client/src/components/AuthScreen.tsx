@@ -16,8 +16,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 }) => {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [name, setName] = useState('');
-  const [username, setUsername] = useState('warden');
-  const [password, setPassword] = useState('warden123');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const showDemoHint = import.meta.env.VITE_SHOW_DEMO_HINT === 'true';
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -124,7 +125,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </button>
           </form>
 
-          {mode === 'login' && (
+          {mode === 'login' && showDemoHint && (
             <p className="mt-4 rounded-tile bg-brand-surface p-3 text-base text-brand-muted">
               {t('demoCredentials')}
             </p>

@@ -32,4 +32,6 @@ const NotificationLogSchema = new Schema<INotificationLog>(
   { timestamps: true }
 );
 
+NotificationLogSchema.index({ buildingId: 1, runDateKey: 1 }, { unique: true });
+
 export const NotificationLog = mongoose.model<INotificationLog>('NotificationLog', NotificationLogSchema);

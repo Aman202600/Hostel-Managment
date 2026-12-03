@@ -1,7 +1,9 @@
-import mongoose, { Schema, Document } from 'mongoose';
+import mongoose, { Schema, Document, Types } from 'mongoose';
 
 export interface IBuilding extends Document {
   name: string;
+  ownerId?: Types.ObjectId | null;
+  memberIds?: Types.ObjectId[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -9,6 +11,8 @@ export interface IBuilding extends Document {
 const BuildingSchema = new Schema<IBuilding>(
   {
     name: { type: String, required: true, trim: true },
+    ownerId: { type: Schema.Types.ObjectId, ref: 'Warden', index: true },
+    memberIds: { type: [Schema.Types.ObjectId], ref: 'Warden', default: [], index: true },
   },
   { timestamps: true }
 );

@@ -4,7 +4,7 @@ import path from 'node:path';
 import express, { Request, RequestHandler, Response, NextFunction } from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
-import { env } from './config/env.js';
+import { ConfigError, getEnv } from './config/env.js';
 import { authRouter } from './routes/auth.js';
 import { buildingRouter } from './routes/building.js';
 import { floorsRouter } from './routes/floors.js';
@@ -12,6 +12,7 @@ import { roomsRouter } from './routes/rooms.js';
 import { bedsRouter } from './routes/beds.js';
 import { paymentsRouter } from './routes/payments.js';
 import { undoRouter } from './routes/undo.js';
+import { HttpError } from './services/db.js';
 
 interface RequestWithId extends Request {
   requestId?: string;
@@ -27,25 +28,43 @@ function resolveClientDist(): string | null {
 }
 
 function buildAllowedOrigins(): Set<string> {
-  const origins = new Set<string>([
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:4000',
-    'http://127.0.0.1:4000',
-    ...env.corsOrigins,
-  ]);
+  const currentEnv = getEnv();
+  const origins = new Set<string>(
+    currentEnv.corsOrigins.filter((origin) => origin !== '*')
+  );
+
+  if (!currentEnv.isProduction) {
+    origins.add('http://localhost:5173');
+    origins.add('http://127.0.0.1:5173');
+    origins.add('http://localhost:4000');
+    origins.add('http://127.0.0.1:4000');
+  }
 
   for (const host of [
     process.env.VERCEL_URL,
     process.env.VERCEL_BRANCH_URL,
     process.env.VERCEL_PROJECT_PRODUCTION_URL,
   ]) {
-    if (host) {
-      origins.add(`https://${host.replace(/^https?:\/\//, '').replace(/\/+$/, '')}`);
+    if (host && host.trim()) {
+      origins.add(`https://${host.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')}`);
     }
   }
 
   return origins;
+}
+
+function isSameHostOrigin(origin: string, req: Request): boolean {
+  try {
+    const parsedOrigin = new URL(origin);
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const rawHost =
+      (typeof forwardedHost === 'string' && forwardedHost.split(',')[0]?.trim()) ||
+      req.headers.host;
+    if (!rawHost) return false;
+    return parsedOrigin.host.toLowerCase() === rawHost.trim().toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
 export interface CreateAppOptions {
@@ -55,8 +74,7 @@ export interface CreateAppOptions {
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
-  const allowedOrigins = buildAllowedOrigins();
-  const allowAll = env.corsOrigins.includes('*');
+  app.set('trust proxy', 1);
 
   app.use((req: RequestWithId, res: Response, next: NextFunction) => {
     const incomingId = req.headers['x-request-id'];
@@ -84,25 +102,35 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   app.use(
-    cors({
-      origin(origin, callback) {
-        if (!origin || allowAll) {
-          callback(null, true);
-          return;
-        }
-        const normalized = origin.replace(/\/+$/, '');
-        if (allowedOrigins.has(normalized)) {
-          callback(null, true);
-          return;
-        }
-        callback(new Error(`CORS_DENIED: ${origin}`));
-      },
-      credentials: true,
-      methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+    cors((req, callback) => {
+      const currentEnv = getEnv();
+      const allowedOrigins = buildAllowedOrigins();
+      const allowAllInDev = !currentEnv.isProduction && currentEnv.corsOrigins.includes('*');
+      const originHeader = req.headers.origin;
+
+      const commonCorsOptions = {
+        credentials: true,
+        methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+        exposedHeaders: ['X-Request-Id'],
+      };
+
+      if (!originHeader || allowAllInDev) {
+        callback(null, { ...commonCorsOptions, origin: true });
+        return;
+      }
+
+      const normalized = originHeader.replace(/\/+$/, '');
+      if (isSameHostOrigin(normalized, req as Request) || allowedOrigins.has(normalized)) {
+        callback(null, { ...commonCorsOptions, origin: true });
+        return;
+      }
+
+      callback(new Error(`CORS_DENIED: ${originHeader}`));
     })
   );
-  app.use(express.json());
+
+  app.use(express.json({ limit: '1mb' }));
 
   app.get('/.well-known/appspecific/com.chrome.devtools.json', (_req, res) => {
     res.status(204).end();
@@ -118,39 +146,52 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  // Database connectivity check (returns 503 if MongoDB is unreachable)
+  // Database connectivity check (returns 500 on missing config, 503 if MongoDB is unreachable)
   app.get('/api/health/db', async (req: RequestWithId, res: Response) => {
     try {
       if (options.checkDatabase) {
         await options.checkDatabase();
       }
       if (mongoose.connection.readyState !== 1) {
-        res.status(503).json({ status: 'error', db: 'disconnected' });
+        res.status(503).json({
+          status: 'error',
+          db: 'disconnected',
+          error: 'Database connection unavailable.',
+          code: 'DATABASE_UNAVAILABLE',
+          requestId: req.requestId,
+        });
         return;
       }
       res.json({ status: 'ok', db: 'connected' });
     } catch (err) {
+      const isConfigErr = err instanceof ConfigError || (err instanceof Error && err.name === 'ConfigError');
+      const status = isConfigErr ? 500 : 503;
+      const errorCategory = isConfigErr ? 'CONFIGURATION_ERROR' : 'DATABASE_UNAVAILABLE';
       console.error(
         JSON.stringify({
           level: 'error',
           requestId: req.requestId,
           method: req.method,
           path: req.originalUrl,
-          status: 503,
-          errorCategory: 'DATABASE_UNAVAILABLE',
+          status,
+          errorCategory,
           message: err instanceof Error ? err.message : 'Database check failed',
         })
       );
-      res.status(503).json({
+      res.status(status).json({
         status: 'error',
         db: 'disconnected',
-        error: 'Database connection unavailable.',
+        error: isConfigErr
+          ? 'Server environment configuration is invalid or missing.'
+          : 'Database connection unavailable.',
+        code: errorCategory,
+        requestId: req.requestId,
       });
     }
   });
 
   if (options.beforeRoutes) {
-    app.use(options.beforeRoutes);
+    app.use('/api', options.beforeRoutes);
   }
 
   app.use('/api/auth', authRouter);
@@ -161,29 +202,38 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('/api', paymentsRouter);
   app.use('/api', undoRouter);
 
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API route not found.' });
+  app.use('/api', (req: RequestWithId, res: Response) => {
+    res.status(404).json({
+      error: 'API route not found.',
+      code: 'NOT_FOUND',
+      requestId: req.requestId,
+    });
   });
 
   const clientDist = resolveClientDist();
   if (clientDist) {
     app.use(express.static(clientDist));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
       res.sendFile(path.join(clientDist, 'index.html'));
     });
   } else {
     app.get('/', (_req, res) => {
+      const currentEnv = getEnv();
       res.json({
         name: 'Hostel Bed Tracker API',
         status: 'ok',
-        ...(env.clientUrl ? { frontendUrl: env.clientUrl } : {}),
+        ...(currentEnv.clientUrl ? { frontendUrl: currentEnv.clientUrl } : {}),
       });
     });
   }
 
   app.use(
     (
-      err: Error & { code?: number; status?: number },
+      err: Error & { code?: number | string; status?: number; type?: string },
       req: RequestWithId,
       res: Response,
       _next: NextFunction
@@ -192,18 +242,26 @@ export function createApp(options: CreateAppOptions = {}) {
       let errorCategory = 'INTERNAL_ERROR';
       let clientMessage = 'Something went wrong on our side. Please try again.';
 
-      if (err instanceof SyntaxError && 'body' in err) {
+      if (err instanceof HttpError) {
+        status = err.status;
+        errorCategory = err.code;
+        clientMessage = err.message;
+      } else if (err instanceof SyntaxError && 'body' in err) {
         status = 400;
         errorCategory = 'INVALID_JSON';
         clientMessage = 'Invalid request body format.';
+      } else if (err.type === 'entity.too.large') {
+        status = 413;
+        errorCategory = 'PAYLOAD_TOO_LARGE';
+        clientMessage = 'Request body is too large.';
       } else if (err.message?.startsWith('CORS_DENIED:')) {
         status = 403;
         errorCategory = 'CORS_DENIED';
         clientMessage = 'Request origin is not allowed.';
-      } else if (err.name === 'ConfigError') {
+      } else if (err instanceof ConfigError || err.name === 'ConfigError') {
         status = 500;
         errorCategory = 'CONFIGURATION_ERROR';
-        clientMessage = 'Server authentication is not configured. Contact support.';
+        clientMessage = 'Server configuration is missing or invalid. Contact support.';
       } else if (err.code === 11000) {
         status = 409;
         errorCategory = 'DUPLICATE_KEY';
@@ -212,14 +270,21 @@ export function createApp(options: CreateAppOptions = {}) {
         status = 400;
         errorCategory = 'VALIDATION_ERROR';
         clientMessage = 'Invalid input data. Please check your details.';
+      } else if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError') {
+        status = 401;
+        errorCategory = 'AUTH_INVALID';
+        clientMessage = 'Your session expired. Please sign in again.';
       } else if (
         err.name === 'MongoServerSelectionError' ||
         err.name === 'MongooseServerSelectionError' ||
         err.name === 'MongoNetworkError' ||
-        err.name === 'MongoAPIError'
+        err.name === 'MongoNetworkTimeoutError' ||
+        err.name === 'MongoWaitQueueTimeoutError' ||
+        err.name === 'MongoAPIError' ||
+        err.name === 'MongooseError'
       ) {
         status = 503;
-        errorCategory = 'DATABASE_ERROR';
+        errorCategory = 'DATABASE_UNAVAILABLE';
         clientMessage = 'Database connection unavailable. Please try again in a moment.';
       }
 
@@ -232,11 +297,14 @@ export function createApp(options: CreateAppOptions = {}) {
           status,
           errorCategory,
           message: err.message,
-          stack: err.stack,
         })
       );
 
-      res.status(status).json({ error: clientMessage });
+      res.status(status).json({
+        error: clientMessage,
+        code: errorCategory,
+        requestId: req.requestId,
+      });
     }
   );
 
