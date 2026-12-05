@@ -9,6 +9,8 @@ interface AuthScreenProps {
   onAuthenticated: (token: string, warden: Warden) => void;
 }
 
+const USERNAME_REGEX = /^[a-z0-9._-]{3,64}$/;
+
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   lang,
   onToggleLang,
@@ -27,12 +29,39 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+
+    const normalizedUsername = username.trim().toLowerCase();
+    if (mode === 'login') {
+      if (!normalizedUsername || !password) {
+        setError('Enter your username and password.');
+        return;
+      }
+    } else {
+      const trimmedName = name.trim();
+      if (!trimmedName || trimmedName.length > 100) {
+        setError('Enter the warden name (1 to 100 characters).');
+        return;
+      }
+      if (!normalizedUsername || normalizedUsername.length < 3 || normalizedUsername.length > 64) {
+        setError('Username must be between 3 and 64 characters.');
+        return;
+      }
+      if (!USERNAME_REGEX.test(normalizedUsername)) {
+        setError('Username may only use letters, numbers, dots, underscores, and hyphens.');
+        return;
+      }
+      if (!password || password.length < 6 || password.length > 128) {
+        setError('Password must be between 6 and 128 characters.');
+        return;
+      }
+    }
+
     setBusy(true);
     try {
       const res =
         mode === 'login'
-          ? await api.login(username, password)
-          : await api.register(name, username, password);
+          ? await api.login(normalizedUsername, password)
+          : await api.register(name.trim(), normalizedUsername, password);
       onAuthenticated(res.token, res.warden);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign in failed. Try again.');

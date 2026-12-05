@@ -92,6 +92,40 @@ export function assertDatabaseConfig(): string {
     throw new ConfigError('MONGODB_URI must start with mongodb:// or mongodb+srv://.');
   }
 
+  const afterScheme = uri.replace(/^mongodb(\+srv)?:\/\//i, '');
+  const authority = afterScheme.split(/[/?#]/)[0];
+  if (!authority || /\s/.test(authority)) {
+    throw new ConfigError('MONGODB_URI authority is empty or contains whitespace.');
+  }
+
+  if ((authority.match(/@/g)?.length ?? 0) > 1) {
+    throw new ConfigError(
+      'MONGODB_URI contains an unencoded "@" in credentials. URL-encode special characters in password.'
+    );
+  }
+
+  const atIdx = authority.indexOf('@');
+  const hostsPart = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  if (!hostsPart) {
+    throw new ConfigError('MONGODB_URI is missing a database host.');
+  }
+
+  for (const hostEntry of hostsPart.split(',')) {
+    if (!hostEntry) {
+      throw new ConfigError('MONGODB_URI contains an empty host entry.');
+    }
+    try {
+      const parsed = new URL(`https://${hostEntry}`);
+      if (!parsed.hostname) {
+        throw new Error('empty hostname');
+      }
+    } catch {
+      throw new ConfigError(
+        'MONGODB_URI has an invalid host or unencoded special characters in credentials.'
+      );
+    }
+  }
+
   if (
     current.isProduction &&
     /(?:^|\/\/|@|,)(?:localhost|127\.0\.0\.1|\[::1\]|::1)(?=[:/,?]|$)/i.test(uri)

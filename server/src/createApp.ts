@@ -67,6 +67,89 @@ function isSameHostOrigin(origin: string, req: Request): boolean {
   }
 }
 
+const NETWORK_DNS_ERROR_CODES = new Set([
+  'ENOTFOUND',
+  'ESERVFAIL',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ETIMEOUT',
+]);
+
+const DATABASE_UNAVAILABLE_ERROR_NAMES = new Set([
+  'MongoServerSelectionError',
+  'MongooseServerSelectionError',
+  'MongoNetworkError',
+  'MongoNetworkTimeoutError',
+  'MongoWaitQueueTimeoutError',
+  'MongoAPIError',
+  'MongoServerError',
+  'MongooseError',
+]);
+
+function redactSecrets(message: string): string {
+  return message.replace(/(mongodb(?:\+srv)?:\/\/[^:\s/]+:)[^@\s]+(@)/gi, '$1***$2');
+}
+
+function classifyInfrastructureError(err: Error & { code?: number | string }): {
+  status: number;
+  code: 'CONFIGURATION_ERROR' | 'DATABASE_UNAVAILABLE';
+  clientMessage: string;
+  healthMessage: string;
+} | null {
+  const isConfigErr =
+    err instanceof ConfigError ||
+    err.name === 'ConfigError' ||
+    err.name === 'MongoParseError' ||
+    (err.name === 'MongoServerError' && (err.code === 18 || err.code === 8000));
+
+  if (isConfigErr) {
+    return {
+      status: 500,
+      code: 'CONFIGURATION_ERROR',
+      clientMessage: 'Server configuration is missing or invalid. Contact support.',
+      healthMessage: 'Server environment configuration is invalid or missing.',
+    };
+  }
+
+  const isDbUnavailable =
+    err.code !== 11000 &&
+    (DATABASE_UNAVAILABLE_ERROR_NAMES.has(err.name) ||
+      (typeof err.code === 'string' && NETWORK_DNS_ERROR_CODES.has(err.code)));
+
+  if (isDbUnavailable) {
+    return {
+      status: 503,
+      code: 'DATABASE_UNAVAILABLE',
+      clientMessage: 'Database connection unavailable. Please try again in a moment.',
+      healthMessage: 'Database connection unavailable.',
+    };
+  }
+
+  return null;
+}
+
+function logRequestError(
+  req: RequestWithId,
+  status: number,
+  errorCategory: string,
+  err: Error & { code?: number | string }
+): void {
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      requestId: req.requestId,
+      method: req.method,
+      path: req.originalUrl,
+      status,
+      errorCategory,
+      errorName: err.name,
+      ...(err.code !== undefined ? { errorCode: err.code } : {}),
+      message: redactSecrets(err.message),
+    })
+  );
+}
+
 export interface CreateAppOptions {
   beforeRoutes?: RequestHandler;
   checkDatabase?: () => Promise<void>;
@@ -163,28 +246,23 @@ export function createApp(options: CreateAppOptions = {}) {
         return;
       }
       res.json({ status: 'ok', db: 'connected' });
-    } catch (err) {
-      const isConfigErr = err instanceof ConfigError || (err instanceof Error && err.name === 'ConfigError');
-      const status = isConfigErr ? 500 : 503;
-      const errorCategory = isConfigErr ? 'CONFIGURATION_ERROR' : 'DATABASE_UNAVAILABLE';
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          requestId: req.requestId,
-          method: req.method,
-          path: req.originalUrl,
-          status,
-          errorCategory,
-          message: err instanceof Error ? err.message : 'Database check failed',
-        })
-      );
-      res.status(status).json({
+    } catch (err: unknown) {
+      const typedErr: Error & { code?: number | string } =
+        err instanceof Error
+          ? (err as Error & { code?: number | string })
+          : new Error('Database check failed');
+      const infra = classifyInfrastructureError(typedErr) ?? {
+        status: 503,
+        code: 'DATABASE_UNAVAILABLE' as const,
+        clientMessage: 'Database connection unavailable. Please try again in a moment.',
+        healthMessage: 'Database connection unavailable.',
+      };
+      logRequestError(req, infra.status, infra.code, typedErr);
+      res.status(infra.status).json({
         status: 'error',
         db: 'disconnected',
-        error: isConfigErr
-          ? 'Server environment configuration is invalid or missing.'
-          : 'Database connection unavailable.',
-        code: errorCategory,
+        error: infra.healthMessage,
+        code: infra.code,
         requestId: req.requestId,
       });
     }
@@ -258,10 +336,6 @@ export function createApp(options: CreateAppOptions = {}) {
         status = 403;
         errorCategory = 'CORS_DENIED';
         clientMessage = 'Request origin is not allowed.';
-      } else if (err instanceof ConfigError || err.name === 'ConfigError') {
-        status = 500;
-        errorCategory = 'CONFIGURATION_ERROR';
-        clientMessage = 'Server configuration is missing or invalid. Contact support.';
       } else if (err.code === 11000) {
         status = 409;
         errorCategory = 'DUPLICATE_KEY';
@@ -274,31 +348,16 @@ export function createApp(options: CreateAppOptions = {}) {
         status = 401;
         errorCategory = 'AUTH_INVALID';
         clientMessage = 'Your session expired. Please sign in again.';
-      } else if (
-        err.name === 'MongoServerSelectionError' ||
-        err.name === 'MongooseServerSelectionError' ||
-        err.name === 'MongoNetworkError' ||
-        err.name === 'MongoNetworkTimeoutError' ||
-        err.name === 'MongoWaitQueueTimeoutError' ||
-        err.name === 'MongoAPIError' ||
-        err.name === 'MongooseError'
-      ) {
-        status = 503;
-        errorCategory = 'DATABASE_UNAVAILABLE';
-        clientMessage = 'Database connection unavailable. Please try again in a moment.';
+      } else {
+        const infra = classifyInfrastructureError(err);
+        if (infra) {
+          status = infra.status;
+          errorCategory = infra.code;
+          clientMessage = infra.clientMessage;
+        }
       }
 
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          requestId: req.requestId,
-          method: req.method,
-          path: req.originalUrl,
-          status,
-          errorCategory,
-          message: err.message,
-        })
-      );
+      logRequestError(req, status, errorCategory, err);
 
       res.status(status).json({
         error: clientMessage,

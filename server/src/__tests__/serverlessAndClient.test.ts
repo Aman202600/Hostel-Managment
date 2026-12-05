@@ -54,10 +54,59 @@ describe('Environment validation & serverless database initialization', () => {
     process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/hostel_bed_tracker';
     expect(() => assertDatabaseConfig()).toThrow(/Atlas, not localhost/i);
 
-    process.env.MONGODB_URI = 'mongodb+srv://user:pass@cluster.mongodb.net/hostel';
+    process.env.MONGODB_URI = 'mongodb+srv://user:p@ss@cluster.mongodb.net/hostel';
+    expect(() => assertDatabaseConfig()).toThrow(/unencoded "@"/i);
+
+    process.env.MONGODB_URI = 'mongodb+srv://user:p#ss@cluster.mongodb.net/hostel';
+    expect(() => assertDatabaseConfig()).toThrow(ConfigError);
+
+    process.env.MONGODB_URI = 'mongodb+srv://user:p%40ss@cluster.mongodb.net/hostel';
     process.env.JWT_SECRET = 'a-strong-production-jwt-secret-key';
     process.env.CRON_SECRET = 'a-strong-production-cron-secret';
     expect(() => validateProductionConfig({ requireCronSecret: true })).not.toThrow();
+
+    process.env.MONGODB_URI =
+      'mongodb://user:pass@host1.mongodb.net:27017,host2.mongodb.net:27017/hostel?ssl=true';
+    expect(() => validateProductionConfig({ requireCronSecret: true })).not.toThrow();
+  });
+
+  it('classifies MongoParseError, Atlas auth MongoServerError, and DNS ENOTFOUND consistently across health/db and routes', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.MONGODB_URI = 'mongodb+srv://user:pass@cluster.mongodb.net/hostel';
+    process.env.JWT_SECRET = 'a-strong-production-jwt-secret-key';
+
+    const atlasAuthErr = Object.assign(new Error('bad auth : authentication failed'), {
+      name: 'MongoServerError',
+      code: 8000,
+    });
+    vi.spyOn(mongoose, 'connect').mockRejectedValueOnce(atlasAuthErr as never);
+
+    const authHealth = await request(serverlessApp).get('/api/health/db');
+    expect(authHealth.status).toBe(500);
+    expect(authHealth.body.code).toBe('CONFIGURATION_ERROR');
+
+    vi.spyOn(mongoose, 'connect').mockRejectedValueOnce(atlasAuthErr as never);
+    const authReg = await request(serverlessApp)
+      .post('/api/auth/register')
+      .send({ name: 'Test', username: 'warden_test', password: 'password123' });
+    expect(authReg.status).toBe(500);
+    expect(authReg.body.code).toBe('CONFIGURATION_ERROR');
+
+    const dnsErr = Object.assign(new Error('querySrv ENOTFOUND _mongodb._tcp.cluster.mongodb.net'), {
+      name: 'Error',
+      code: 'ENOTFOUND',
+    });
+    vi.spyOn(mongoose, 'connect').mockRejectedValueOnce(dnsErr as never);
+    const dnsHealth = await request(serverlessApp).get('/api/health/db');
+    expect(dnsHealth.status).toBe(503);
+    expect(dnsHealth.body.code).toBe('DATABASE_UNAVAILABLE');
+
+    vi.spyOn(mongoose, 'connect').mockRejectedValueOnce(dnsErr as never);
+    const dnsReg = await request(serverlessApp)
+      .post('/api/auth/register')
+      .send({ name: 'Test', username: 'warden_test', password: 'password123' });
+    expect(dnsReg.status).toBe(503);
+    expect(dnsReg.body.code).toBe('DATABASE_UNAVAILABLE');
   });
 
   it('returns 500 CONFIGURATION_ERROR from serverless app when production config is missing', async () => {
