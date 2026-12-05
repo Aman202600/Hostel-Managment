@@ -44,6 +44,26 @@ function attachConnectionListeners() {
   });
 }
 
+function logServerlessInit(stage: string, extra?: Record<string, unknown>) {
+  if (process.env.VITEST) return;
+  const currentEnv = getEnv();
+  console.info(
+    JSON.stringify({
+      level: 'info',
+      event: '[SERVERLESS_INIT]',
+      stage,
+      timestamp: new Date().toISOString(),
+      isProduction: currentEnv.isProduction,
+      hasMongoUri: currentEnv.hasExplicitMongoUri,
+      hasJwtSecret: Boolean(currentEnv.jwtSecret),
+      readyState: mongoose.connection.readyState,
+      ...extra,
+    })
+  );
+}
+
+logServerlessInit('module_loaded');
+
 export async function ensureDatabase(): Promise<typeof mongoose> {
   const uri = assertDatabaseConfig();
   assertJwtConfigValue();
@@ -62,6 +82,7 @@ export async function ensureDatabase(): Promise<typeof mongoose> {
   }
 
   if (!cache.promise) {
+    logServerlessInit('db_connecting');
     cache.promise = mongoose
       .connect(uri, {
         serverSelectionTimeoutMS: 5000,
@@ -69,6 +90,7 @@ export async function ensureDatabase(): Promise<typeof mongoose> {
       })
       .then((conn) => {
         cache.conn = conn;
+        logServerlessInit('db_connected');
         return conn;
       })
       .catch((err) => {

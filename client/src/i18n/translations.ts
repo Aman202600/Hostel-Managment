@@ -14,7 +14,7 @@ export const translations = {
     createWarden: 'Add new warden account',
     backToSignIn: 'Back to sign in',
     registerWarden: 'Create warden account',
-    demoCredentials: 'Default warden: username "warden", password "warden123"',
+    demoCredentials: 'Local dev demo seeding is enabled via ALLOW_DEMO_SEED.',
     signOut: 'Sign out',
     loadDemoData: 'Load demo data',
     // Setup wizard
@@ -124,7 +124,7 @@ export const translations = {
     createWarden: 'नया वार्डन खाता बनाएं',
     backToSignIn: 'लॉग इन पर वापस जाएं',
     registerWarden: 'वार्डन खाता बनाएं',
-    demoCredentials: 'डिफ़ॉल्ट वार्डन: यूज़रनेम "warden", पासवर्ड "warden123"',
+    demoCredentials: 'लोकल डेव डेमो सीडिंग ALLOW_DEMO_SEED द्वारा सक्षम है।',
     signOut: 'लॉग आउट',
     loadDemoData: 'डेमो डेटा लोड करें',
     wizardHostelQuestion: 'आपके हॉस्टल का नाम क्या है?',

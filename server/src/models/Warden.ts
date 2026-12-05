@@ -22,4 +22,6 @@ const WardenSchema = new Schema<IWarden>(
   { timestamps: true }
 );
 
-export const Warden = mongoose.model<IWarden>('Warden', WardenSchema);
+export const Warden =
+  (mongoose.models.Warden as mongoose.Model<IWarden> | undefined) ||
+  mongoose.model<IWarden>('Warden', WardenSchema);

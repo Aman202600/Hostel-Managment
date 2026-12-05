@@ -37,4 +37,6 @@ const BedSchema = new Schema<IBed>(
 
 BedSchema.index({ roomId: 1, number: 1 }, { unique: true });
 
-export const Bed = mongoose.model<IBed>('Bed', BedSchema);
+export const Bed =
+  (mongoose.models.Bed as mongoose.Model<IBed> | undefined) ||
+  mongoose.model<IBed>('Bed', BedSchema);

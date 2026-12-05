@@ -21,4 +21,6 @@ const RoomSchema = new Schema<IRoom>(
   { timestamps: true }
 );
 
-export const Room = mongoose.model<IRoom>('Room', RoomSchema);
+export const Room =
+  (mongoose.models.Room as mongoose.Model<IRoom> | undefined) ||
+  mongoose.model<IRoom>('Room', RoomSchema);

@@ -237,6 +237,18 @@ describe('Client API error classification, URL normalization, and session recove
       name: 'ApiError',
       category: 'cancelled',
     });
+
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
+    await expect(api.register('W', 'warden_net', 'password123')).rejects.toMatchObject({
+      name: 'ApiError',
+      category: 'network',
+    });
+
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new DOMException('Aborted', 'AbortError')));
+    await expect(api.register('W', 'warden_to', 'password123')).rejects.toMatchObject({
+      name: 'ApiError',
+      category: 'timeout',
+    });
   });
 
   it('does not force logout on temporary server failures and recovers building independently of notifications', () => {

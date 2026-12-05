@@ -20,7 +20,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const showDemoHint = import.meta.env.VITE_SHOW_DEMO_HINT === 'true';
+  const showDemoHint =
+    import.meta.env.DEV && import.meta.env.VITE_SHOW_DEMO_HINT === 'true';
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -28,6 +29,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setError(null);
 
     const normalizedUsername = username.trim().toLowerCase();

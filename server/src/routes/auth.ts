@@ -1,4 +1,5 @@
-import { Router } from 'express';
+import mongoose from 'mongoose';
+import { Router, Request } from 'express';
 import bcrypt from 'bcryptjs';
 import { Warden } from '../models/Warden.js';
 import { getEnv } from '../config/env.js';
@@ -21,6 +22,23 @@ const authRateLimiter = createRateLimiter({
 });
 
 const USERNAME_REGEX = /^[a-z0-9._-]{3,64}$/;
+
+function logRegisterStage(
+  event: string,
+  req: Request & { requestId?: string },
+  extra?: Record<string, unknown>
+): void {
+  if (process.env.VITEST) return;
+  console.info(
+    JSON.stringify({
+      level: 'info',
+      event,
+      timestamp: new Date().toISOString(),
+      requestId: req.requestId,
+      ...extra,
+    })
+  );
+}
 
 /**
  * Seeds a disposable demo warden only when explicitly enabled in non-production
@@ -92,7 +110,9 @@ authRouter.post(
 authRouter.post(
   '/register',
   authRateLimiter,
-  asyncHandler(async (req, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    logRegisterStage('[REGISTER_REQUEST_RECEIVED]', req);
+
     const username = String(req.body?.username ?? '').trim().toLowerCase();
     const name = String(req.body?.name ?? '').trim();
     const password = String(req.body?.password ?? '');
@@ -116,8 +136,14 @@ authRouter.post(
       return;
     }
 
+    logRegisterStage('[REGISTER_VALIDATION_COMPLETE]', req, { username });
+
     // Verify JWT configuration before inserting into MongoDB to avoid orphan accounts
     assertJwtConfig();
+
+    logRegisterStage('[REGISTER_DB_CONNECTION_READY]', req, {
+      readyState: mongoose.connection.readyState,
+    });
 
     const existing = await Warden.findOne({ username });
     if (existing) {
@@ -125,7 +151,11 @@ authRouter.post(
       return;
     }
 
+    logRegisterStage('[REGISTER_DUPLICATE_CHECK_COMPLETE]', req, { username });
+
     const passwordHash = await bcrypt.hash(password, 10);
+    logRegisterStage('[REGISTER_PASSWORD_HASH_COMPLETE]', req, { username });
+
     let warden;
     try {
       warden = await Warden.create({
@@ -140,8 +170,17 @@ authRouter.post(
         res.status(409).json({ error: 'This username is already taken. Pick another.' });
         return;
       }
+      logRegisterStage('[REGISTER_ERROR]', req, {
+        stage: 'user_create',
+        errorName: err instanceof Error ? err.name : 'Error',
+      });
       throw err;
     }
+
+    logRegisterStage('[REGISTER_USER_CREATED]', req, {
+      wardenId: warden._id.toString(),
+      username,
+    });
 
     try {
       const payload = {
@@ -151,8 +190,14 @@ authRouter.post(
         role: warden.role,
       };
       const token = signWardenToken(payload);
+      logRegisterStage('[REGISTER_JWT_CREATED]', req, { wardenId: payload.id });
       res.status(201).json({ token, warden: payload });
+      logRegisterStage('[REGISTER_SUCCESS]', req, { wardenId: payload.id });
     } catch (err) {
+      logRegisterStage('[REGISTER_ERROR]', req, {
+        stage: 'jwt_sign',
+        errorName: err instanceof Error ? err.name : 'Error',
+      });
       await Warden.deleteOne({ _id: warden._id }).catch(() => undefined);
       throw err;
     }

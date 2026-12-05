@@ -17,4 +17,6 @@ const BuildingSchema = new Schema<IBuilding>(
   { timestamps: true }
 );
 
-export const Building = mongoose.model<IBuilding>('Building', BuildingSchema);
+export const Building =
+  (mongoose.models.Building as mongoose.Model<IBuilding> | undefined) ||
+  mongoose.model<IBuilding>('Building', BuildingSchema);

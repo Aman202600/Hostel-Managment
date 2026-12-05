@@ -17,4 +17,6 @@ const FloorSchema = new Schema<IFloor>(
   { timestamps: true }
 );
 
-export const Floor = mongoose.model<IFloor>('Floor', FloorSchema);
+export const Floor =
+  (mongoose.models.Floor as mongoose.Model<IFloor> | undefined) ||
+  mongoose.model<IFloor>('Floor', FloorSchema);

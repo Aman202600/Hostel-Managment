@@ -28,4 +28,6 @@ const AuditLogSchema = new Schema<IAuditLog>(
   { timestamps: true }
 );
 
-export const AuditLog = mongoose.model<IAuditLog>('AuditLog', AuditLogSchema);
+export const AuditLog =
+  (mongoose.models.AuditLog as mongoose.Model<IAuditLog> | undefined) ||
+  mongoose.model<IAuditLog>('AuditLog', AuditLogSchema);

@@ -138,6 +138,7 @@ function logRequestError(
   console.error(
     JSON.stringify({
       level: 'error',
+      ...(req.originalUrl.startsWith('/api/auth/register') ? { event: '[REGISTER_ERROR]' } : {}),
       requestId: req.requestId,
       method: req.method,
       path: req.originalUrl,
