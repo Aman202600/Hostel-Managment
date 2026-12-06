@@ -155,6 +155,19 @@ describe('Environment validation & serverless database initialization', () => {
     const conn = await ensureDatabase();
     expect(conn).toBe(mongoose);
     expect(connectSpy).toHaveBeenCalledTimes(2);
+
+    // If readyState is already connected externally, ensureDatabase reuses without calling connect() again
+    Object.defineProperty(mongoose.connection, 'readyState', {
+      configurable: true,
+      value: 1,
+    });
+    try {
+      const reusedConn = await ensureDatabase();
+      expect(reusedConn).toBe(mongoose);
+      expect(connectSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      delete (mongoose.connection as { readyState?: number }).readyState;
+    }
   });
 });
 

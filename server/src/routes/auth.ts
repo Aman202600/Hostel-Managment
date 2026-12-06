@@ -136,12 +136,12 @@ authRouter.post(
       return;
     }
 
-    logRegisterStage('[REGISTER_VALIDATION_COMPLETE]', req, { username });
+    logRegisterStage('[REGISTER_VALIDATION_SUCCESS]', req, { username });
 
     // Verify JWT configuration before inserting into MongoDB to avoid orphan accounts
     assertJwtConfig();
 
-    logRegisterStage('[REGISTER_DB_CONNECTION_READY]', req, {
+    logRegisterStage('[REGISTER_DB_READY]', req, {
       readyState: mongoose.connection.readyState,
     });
 
@@ -190,7 +190,7 @@ authRouter.post(
         role: warden.role,
       };
       const token = signWardenToken(payload);
-      logRegisterStage('[REGISTER_JWT_CREATED]', req, { wardenId: payload.id });
+      logRegisterStage('[REGISTER_JWT_GENERATED]', req, { wardenId: payload.id });
       res.status(201).json({ token, warden: payload });
       logRegisterStage('[REGISTER_SUCCESS]', req, { wardenId: payload.id });
     } catch (err) {

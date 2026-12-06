@@ -44,45 +44,63 @@ function attachConnectionListeners() {
   });
 }
 
-function logServerlessInit(stage: string, extra?: Record<string, unknown>) {
-  if (process.env.VITEST) return;
-  const currentEnv = getEnv();
-  console.info(
-    JSON.stringify({
-      level: 'info',
-      event: '[SERVERLESS_INIT]',
-      stage,
-      timestamp: new Date().toISOString(),
-      isProduction: currentEnv.isProduction,
-      hasMongoUri: currentEnv.hasExplicitMongoUri,
-      hasJwtSecret: Boolean(currentEnv.jwtSecret),
-      readyState: mongoose.connection.readyState,
-      ...extra,
-    })
-  );
+function sanitizeDbErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/(mongodb(?:\+srv)?:\/\/[^:\s/]+:)[^@\s]+(@)/gi, '$1***$2')
+    .replace(/@[a-z0-9.-]+\.mongodb\.net/gi, '@<atlas-cluster>');
 }
 
-logServerlessInit('module_loaded');
+function logDbEvent(
+  level: 'info' | 'error',
+  event: string,
+  extra?: Record<string, unknown>
+) {
+  if (process.env.VITEST) return;
+  const payload = JSON.stringify({
+    level,
+    event,
+    timestamp: new Date().toISOString(),
+    readyState: mongoose.connection.readyState,
+    ...extra,
+  });
+  if (level === 'error') {
+    console.error(payload);
+  } else {
+    console.info(payload);
+  }
+}
 
-export async function ensureDatabase(): Promise<typeof mongoose> {
+const initialEnv = getEnv();
+logDbEvent('info', '[SERVERLESS_INIT]', {
+  stage: 'module_loaded',
+  isProduction: initialEnv.isProduction,
+  hasMongoUri: initialEnv.hasExplicitMongoUri,
+  hasJwtSecret: Boolean(initialEnv.jwtSecret),
+});
+
+export async function ensureDatabase(requestId?: string): Promise<typeof mongoose> {
   const uri = assertDatabaseConfig();
   assertJwtConfigValue();
   attachConnectionListeners();
 
-  if (cache.conn) {
-    if (mongoose.connection.readyState === 1) {
-      return cache.conn;
+  if (mongoose.connection.readyState === 1) {
+    if (!cache.conn) {
+      cache.conn = mongoose;
     }
-    cache.conn = null;
-    cache.promise = null;
+    logDbEvent('info', '[DB_CONNECTION_REUSED]', { ...(requestId ? { requestId } : {}) });
+    return cache.conn;
   }
+
+  cache.conn = null;
 
   if (mongoose.connection.readyState === 3) {
     await mongoose.disconnect().catch(() => undefined);
   }
 
   if (!cache.promise) {
-    logServerlessInit('db_connecting');
+    const start = performance.now();
+    logDbEvent('info', '[DB_CONNECTION_STARTED]', { ...(requestId ? { requestId } : {}) });
     cache.promise = mongoose
       .connect(uri, {
         serverSelectionTimeoutMS: 5000,
@@ -90,12 +108,25 @@ export async function ensureDatabase(): Promise<typeof mongoose> {
       })
       .then((conn) => {
         cache.conn = conn;
-        logServerlessInit('db_connected');
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        logDbEvent('info', '[DB_CONNECTION_SUCCESS]', {
+          ...(requestId ? { requestId } : {}),
+          durationMs,
+        });
         return conn;
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         cache.promise = null;
         cache.conn = null;
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        const typedErr = err as { name?: string; code?: number | string };
+        logDbEvent('error', '[DB_CONNECTION_FAILED]', {
+          ...(requestId ? { requestId } : {}),
+          durationMs,
+          errorName: typedErr?.name ?? 'Error',
+          ...(typedErr?.code !== undefined ? { errorCode: typedErr.code } : {}),
+          message: sanitizeDbErrorMessage(err),
+        });
         throw err;
       });
   }
@@ -103,8 +134,8 @@ export async function ensureDatabase(): Promise<typeof mongoose> {
   return await cache.promise;
 }
 
-export async function ensureDatabaseAndWarden(): Promise<typeof mongoose> {
-  const conn = await ensureDatabase();
+export async function ensureDatabaseAndWarden(requestId?: string): Promise<typeof mongoose> {
+  const conn = await ensureDatabase(requestId);
 
   const currentEnv = getEnv();
   if (!currentEnv.isProduction && currentEnv.allowDemoSeed) {
@@ -121,17 +152,18 @@ export async function ensureDatabaseAndWarden(): Promise<typeof mongoose> {
 }
 
 const app = createApp({
-  beforeRoutes: async (_req: Request, _res: Response, next: NextFunction) => {
+  beforeRoutes: async (req: Request, _res: Response, next: NextFunction) => {
     try {
-      await ensureDatabaseAndWarden();
+      const requestId = (req as Request & { requestId?: string }).requestId;
+      await ensureDatabaseAndWarden(requestId);
       next();
     } catch (err) {
       // Forward ConfigError (500) and Mongo connection errors (503) to centralized error middleware
       next(err);
     }
   },
-  checkDatabase: async () => {
-    await ensureDatabase();
+  checkDatabase: async (requestId?: string) => {
+    await ensureDatabase(requestId);
   },
 });
 

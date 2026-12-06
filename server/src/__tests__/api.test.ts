@@ -342,6 +342,8 @@ describe('Hostel Bed Tracker API & server rules', () => {
     const dbHealthRes = await request(app).get('/api/health/db');
     expect(dbHealthRes.status).toBe(200);
     expect(dbHealthRes.body.db).toBe('connected');
+    expect(dbHealthRes.body.dbState).toBe('connected');
+    expect(dbHealthRes.body.ping).toBe('ok');
 
     // Malformed JSON payload returns 400 INVALID_JSON with requestId
     const malformedRes = await request(app)
@@ -379,6 +381,8 @@ describe('Hostel Bed Tracker API & server rules', () => {
     });
     const dbDownRes = await request(unavailableApp).get('/api/health/db');
     expect(dbDownRes.status).toBe(503);
+    expect(dbDownRes.body.status).toBe('unavailable');
+    expect(dbDownRes.body.dbState).toBe('disconnected');
     expect(dbDownRes.body.error).toBe('Database connection unavailable.');
     expect(dbDownRes.body.code).toBe('DATABASE_UNAVAILABLE');
 

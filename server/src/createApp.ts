@@ -153,7 +153,7 @@ function logRequestError(
 
 export interface CreateAppOptions {
   beforeRoutes?: RequestHandler;
-  checkDatabase?: () => Promise<void>;
+  checkDatabase?: (requestId?: string) => Promise<void>;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -230,23 +230,33 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  // Database connectivity check (returns 500 on missing config, 503 if MongoDB is unreachable)
+  // Database readiness check (connects, pings MongoDB, and returns 500 on config error or 503 if unavailable)
   app.get('/api/health/db', async (req: RequestWithId, res: Response) => {
+    const start = performance.now();
     try {
       if (options.checkDatabase) {
-        await options.checkDatabase();
+        await options.checkDatabase(req.requestId);
       }
-      if (mongoose.connection.readyState !== 1) {
+      if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
         res.status(503).json({
-          status: 'error',
+          status: 'unavailable',
           db: 'disconnected',
+          dbState: 'disconnected',
           error: 'Database connection unavailable.',
           code: 'DATABASE_UNAVAILABLE',
           requestId: req.requestId,
         });
         return;
       }
-      res.json({ status: 'ok', db: 'connected' });
+      await mongoose.connection.db.admin().ping();
+      const latencyMs = Math.round((performance.now() - start) * 100) / 100;
+      res.json({
+        status: 'ok',
+        db: 'connected',
+        dbState: 'connected',
+        ping: 'ok',
+        latencyMs,
+      });
     } catch (err: unknown) {
       const typedErr: Error & { code?: number | string } =
         err instanceof Error
@@ -260,8 +270,9 @@ export function createApp(options: CreateAppOptions = {}) {
       };
       logRequestError(req, infra.status, infra.code, typedErr);
       res.status(infra.status).json({
-        status: 'error',
+        status: infra.status === 503 ? 'unavailable' : 'error',
         db: 'disconnected',
+        dbState: 'disconnected',
         error: infra.healthMessage,
         code: infra.code,
         requestId: req.requestId,
